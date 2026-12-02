@@ -1605,35 +1605,52 @@ boost::python::tuple compute_summation_fast(
 }
 
 // 5. Fast parallel shoebox extraction directly from a 3D (B, H, W) raw volume
+inline bool point_in_poly_even_odd(
+    const double* poly_xy, int n_pts, double x, double y
+) {
+    int j = n_pts - 1;
+    bool inside = false;
+    for (int i = 0; i < n_pts; ++i) {
+        double xi = poly_xy[2 * i], yi = poly_xy[2 * i + 1];
+        double xj = poly_xy[2 * j], yj = poly_xy[2 * j + 1];
+        if (((yi > y) != (yj > y)) &&
+            (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    return inside;
+}
+
 inline int32_t read_raw_pixel_i32(
-    const void* row_ptr, int x, int dtype_code, int32_t invalid_top
+    const void* row_ptr, std::size_t x, int dtype_code, std::int64_t invalid_top
 ) {
     if (dtype_code == 4) {
         int32_t v = static_cast<const int32_t*>(row_ptr)[x];
-        if (__builtin_expect(invalid_top > 0 && v >= invalid_top - 2, 0)) {
-            if (v == invalid_top - 1) return -1;
-            if (v == invalid_top - 2) return -2;
+        if (__builtin_expect(invalid_top > 0 && static_cast<std::int64_t>(v) >= invalid_top - 2, 0)) {
+            if (static_cast<std::int64_t>(v) == invalid_top - 1) return -1;
+            if (static_cast<std::int64_t>(v) == invalid_top - 2) return -2;
         }
         return v;
     } else if (dtype_code == 1) {
         int32_t v = static_cast<int32_t>(static_cast<const uint16_t*>(row_ptr)[x]);
-        if (__builtin_expect(invalid_top > 0 && v >= invalid_top - 2, 0)) {
-            return v - invalid_top;
+        if (__builtin_expect(invalid_top > 0 && static_cast<std::int64_t>(v) >= invalid_top - 2, 0)) {
+            return static_cast<int32_t>(static_cast<std::int64_t>(v) - invalid_top);
         }
         return v;
     } else if (dtype_code == 2) {
         int32_t v = static_cast<int32_t>(static_cast<const int16_t*>(row_ptr)[x]);
-        if (__builtin_expect(invalid_top > 0 && v >= invalid_top - 2, 0)) {
-            return v - invalid_top;
+        if (__builtin_expect(invalid_top > 0 && static_cast<std::int64_t>(v) >= invalid_top - 2, 0)) {
+            return static_cast<int32_t>(static_cast<std::int64_t>(v) - invalid_top);
         }
         return v;
     } else {
-        int32_t v = static_cast<int32_t>(static_cast<const uint32_t*>(row_ptr)[x]);
-        if (__builtin_expect(invalid_top > 0 && v >= invalid_top - 2, 0)) {
-            if (v == invalid_top - 1) return -1;
-            if (v == invalid_top - 2) return -2;
+        uint32_t uv = static_cast<const uint32_t*>(row_ptr)[x];
+        if (__builtin_expect(invalid_top > 0 && static_cast<std::int64_t>(uv) >= invalid_top - 2, 0)) {
+            if (static_cast<std::int64_t>(uv) == invalid_top - 1) return -1;
+            if (static_cast<std::int64_t>(uv) == invalid_top - 2) return -2;
         }
-        return v;
+        return static_cast<int32_t>(uv);
     }
 }
 
@@ -1643,26 +1660,38 @@ std::size_t extract_shoeboxes_from_volume_typed(
     std::size_t static_mask_addr,
     std::size_t rejected_addr,
     int dtype_code,
-    int invalid_top,
+    std::int64_t invalid_top,
     int tr_min,
     int tr_max,
     int frame0,
     int frame1,
     std::size_t H,
     std::size_t W,
-    std::size_t valid_flags_addr)
+    std::size_t valid_flags_addr,
+    boost::python::object poly_tuple = boost::python::object())
 {
+    using namespace boost::python;
     const uint8_t* vol_bytes = reinterpret_cast<const uint8_t*>(vol_addr);
     const uint8_t* static_mask = reinterpret_cast<const uint8_t*>(static_mask_addr);
     const uint8_t* rejected = reinterpret_cast<const uint8_t*>(rejected_addr);
     uint8_t* valid_flags = reinterpret_cast<uint8_t*>(valid_flags_addr);
+    std::size_t poly_offs_addr = 0, poly_bboxes_addr = 0, poly_verts_addr = 0;
+    if (!poly_tuple.is_none() && boost::python::len(poly_tuple) == 3) {
+        poly_offs_addr = extract<std::size_t>(poly_tuple[0])();
+        poly_bboxes_addr = extract<std::size_t>(poly_tuple[1])();
+        poly_verts_addr = extract<std::size_t>(poly_tuple[2])();
+    }
+    const int32_t* poly_offs = reinterpret_cast<const int32_t*>(poly_offs_addr);
+    const int32_t* poly_bboxes = reinterpret_cast<const int32_t*>(poly_bboxes_addr);
+    const double* poly_verts = reinterpret_cast<const double*>(poly_verts_addr);
+    bool has_dyn_poly = (poly_offs != nullptr && poly_bboxes != nullptr && poly_verts != nullptr);
     std::int64_t n = static_cast<std::int64_t>(self.size());
     int yi = static_cast<int>(H);
     int xi = static_cast<int>(W);
     std::size_t elem_size = (dtype_code <= 2) ? 2 : 4;
     std::size_t row_bytes = W * elem_size;
     std::size_t stride_f_bytes = H * row_bytes;
-    int32_t inv_top_i32 = static_cast<int32_t>(invalid_top);
+    std::int64_t inv_top_i32 = invalid_top;
 
     parallel_for(n, [&](std::int64_t r) {
         auto& sbox = self[r];
@@ -1709,26 +1738,40 @@ std::size_t extract_shoeboxes_from_volume_typed(
 
         if (sbox.flat) {
             for (int z = 0; z < zs; ++z) {
-                int vf = (z0 + z) - frame0;
+                int f_abs = z0 + z;
+                int vf = f_abs - frame0;
                 bool is_rej = (rejected[vf] != 0);
+                int p_start = has_dyn_poly ? poly_offs[f_abs] : 0;
+                int n_p = has_dyn_poly ? (poly_offs[f_abs + 1] - p_start) : 0;
+                const int32_t* pb = (n_p >= 3) ? (poly_bboxes + 4 * f_abs) : nullptr;
+                bool poly_hit_sb = (pb != nullptr && x1 > pb[0] && x0 < pb[1] && y1 > pb[2] && y0 < pb[3]);
+                const double* pv_ptr = poly_hit_sb ? (poly_verts + 2 * p_start) : nullptr;
                 const uint8_t* vol_f = vol_bytes + static_cast<std::size_t>(vf) * stride_f_bytes;
                 for (int y = yb; y < ye; ++y) {
-                    const void* vol_row = vol_f + static_cast<std::size_t>(y + y0) * row_bytes;
-                    const uint8_t* sm_row = static_mask + static_cast<std::size_t>(y + y0) * W;
+                    int iy = y + y0;
+                    bool poly_hit_y = (poly_hit_sb && iy >= pb[2] && iy < pb[3]);
+                    const void* vol_row = vol_f + static_cast<std::size_t>(iy) * row_bytes;
+                    const uint8_t* sm_row = static_mask + static_cast<std::size_t>(iy) * W;
                     float* sd_row = sdata + static_cast<std::size_t>(y) * s_stride_y;
                     uint8_t* smk_row = smask + static_cast<std::size_t>(y) * s_stride_y;
                     if (is_rej) {
                         for (int x = xb; x < xe; ++x) {
-                            int32_t raw_val = read_raw_pixel_i32(vol_row, x + x0, dtype_code, inv_top_i32);
+                            int32_t raw_val = read_raw_pixel_i32(vol_row, static_cast<std::size_t>(x + x0), dtype_code, inv_top_i32);
                             sd_row[x] += static_cast<float>(raw_val);
                             smk_row[x] = 0;
                         }
                     } else {
                         for (int x = xb; x < xe; ++x) {
-                            int32_t raw_val = read_raw_pixel_i32(vol_row, x + x0, dtype_code, inv_top_i32);
+                            int ix = x + x0;
+                            int32_t raw_val = read_raw_pixel_i32(vol_row, static_cast<std::size_t>(ix), dtype_code, inv_top_i32);
                             sd_row[x] += static_cast<float>(raw_val);
                             bool sv = (smk_row[x] & dials::model::Valid) != 0;
-                            bool mv = (sm_row[x + x0] != 0) && (raw_val >= tr_min) && (raw_val <= tr_max);
+                            bool mv = (sm_row[ix] != 0) && (raw_val >= tr_min) && (raw_val <= tr_max);
+                            if (mv && poly_hit_y && ix >= pb[0] && ix < pb[1]) {
+                                if (point_in_poly_even_odd(pv_ptr, n_p, static_cast<double>(ix) + 0.5, static_cast<double>(iy) + 0.5)) {
+                                    mv = false;
+                                }
+                            }
                             smk_row[x] = (mv && (z == 0 ? true : sv)) ? dials::model::Valid : 0;
                         }
                     }
@@ -1736,27 +1779,41 @@ std::size_t extract_shoeboxes_from_volume_typed(
             }
         } else {
             for (int z = 0; z < zs; ++z) {
-                int vf = (z0 + z) - frame0;
+                int f_abs = z0 + z;
+                int vf = f_abs - frame0;
                 bool is_rej = (rejected[vf] != 0);
+                int p_start = has_dyn_poly ? poly_offs[f_abs] : 0;
+                int n_p = has_dyn_poly ? (poly_offs[f_abs + 1] - p_start) : 0;
+                const int32_t* pb = (n_p >= 3) ? (poly_bboxes + 4 * f_abs) : nullptr;
+                bool poly_hit_sb = (pb != nullptr && x1 > pb[0] && x0 < pb[1] && y1 > pb[2] && y0 < pb[3]);
+                const double* pv_ptr = poly_hit_sb ? (poly_verts + 2 * p_start) : nullptr;
                 const uint8_t* vol_f = vol_bytes + static_cast<std::size_t>(vf) * stride_f_bytes;
                 float* sd_z = sdata + static_cast<std::size_t>(z) * s_stride_z;
                 uint8_t* smk_z = smask + static_cast<std::size_t>(z) * s_stride_z;
                 for (int y = yb; y < ye; ++y) {
-                    const void* vol_row = vol_f + static_cast<std::size_t>(y + y0) * row_bytes;
-                    const uint8_t* sm_row = static_mask + static_cast<std::size_t>(y + y0) * W;
+                    int iy = y + y0;
+                    bool poly_hit_y = (poly_hit_sb && iy >= pb[2] && iy < pb[3]);
+                    const void* vol_row = vol_f + static_cast<std::size_t>(iy) * row_bytes;
+                    const uint8_t* sm_row = static_mask + static_cast<std::size_t>(iy) * W;
                     float* sd_row = sd_z + static_cast<std::size_t>(y) * s_stride_y;
                     uint8_t* smk_row = smk_z + static_cast<std::size_t>(y) * s_stride_y;
                     if (is_rej) {
                         for (int x = xb; x < xe; ++x) {
-                            int32_t raw_val = read_raw_pixel_i32(vol_row, x + x0, dtype_code, inv_top_i32);
+                            int32_t raw_val = read_raw_pixel_i32(vol_row, static_cast<std::size_t>(x + x0), dtype_code, inv_top_i32);
                             sd_row[x] = static_cast<float>(raw_val);
                             smk_row[x] = 0;
                         }
                     } else {
                         for (int x = xb; x < xe; ++x) {
-                            int32_t raw_val = read_raw_pixel_i32(vol_row, x + x0, dtype_code, inv_top_i32);
+                            int ix = x + x0;
+                            int32_t raw_val = read_raw_pixel_i32(vol_row, static_cast<std::size_t>(ix), dtype_code, inv_top_i32);
                             sd_row[x] = static_cast<float>(raw_val);
-                            bool mv = (sm_row[x + x0] != 0) && (raw_val >= tr_min) && (raw_val <= tr_max);
+                            bool mv = (sm_row[ix] != 0) && (raw_val >= tr_min) && (raw_val <= tr_max);
+                            if (mv && poly_hit_y && ix >= pb[0] && ix < pb[1]) {
+                                if (point_in_poly_even_odd(pv_ptr, n_p, static_cast<double>(ix) + 0.5, static_cast<double>(iy) + 0.5)) {
+                                    mv = false;
+                                }
+                            }
                             smk_row[x] = mv ? dials::model::Valid : 0;
                         }
                     }
@@ -1787,7 +1844,7 @@ std::size_t extract_shoeboxes_from_volume(
 {
     return extract_shoeboxes_from_volume_typed(
         self, vol_addr, static_mask_addr, rejected_addr,
-        4, 0, tr_min, tr_max, frame0, frame1, H, W, valid_flags_addr
+        4, 0, tr_min, tr_max, frame0, frame1, H, W, valid_flags_addr, boost::python::object()
     );
 }
 
@@ -1797,26 +1854,38 @@ void extract_wide_shoeboxes_slice_from_volume_typed(
     std::size_t static_mask_addr,
     std::size_t rejected_addr,
     int dtype_code,
-    int invalid_top,
+    std::int64_t invalid_top,
     int tr_min,
     int tr_max,
     int chunk_frame0,
     int chunk_frame1,
     std::size_t H,
     std::size_t W,
-    std::size_t valid_flags_addr)
+    std::size_t valid_flags_addr,
+    boost::python::object poly_tuple = boost::python::object())
 {
+    using namespace boost::python;
     const uint8_t* vol_bytes = reinterpret_cast<const uint8_t*>(vol_addr);
     const uint8_t* static_mask = reinterpret_cast<const uint8_t*>(static_mask_addr);
     const uint8_t* rejected = reinterpret_cast<const uint8_t*>(rejected_addr);
     uint8_t* valid_flags = reinterpret_cast<uint8_t*>(valid_flags_addr);
+    std::size_t poly_offs_addr = 0, poly_bboxes_addr = 0, poly_verts_addr = 0;
+    if (!poly_tuple.is_none() && boost::python::len(poly_tuple) == 3) {
+        poly_offs_addr = extract<std::size_t>(poly_tuple[0])();
+        poly_bboxes_addr = extract<std::size_t>(poly_tuple[1])();
+        poly_verts_addr = extract<std::size_t>(poly_tuple[2])();
+    }
+    const int32_t* poly_offs = reinterpret_cast<const int32_t*>(poly_offs_addr);
+    const int32_t* poly_bboxes = reinterpret_cast<const int32_t*>(poly_bboxes_addr);
+    const double* poly_verts = reinterpret_cast<const double*>(poly_verts_addr);
+    bool has_dyn_poly = (poly_offs != nullptr && poly_bboxes != nullptr && poly_verts != nullptr);
     std::int64_t n = static_cast<std::int64_t>(self.size());
     int yi = static_cast<int>(H);
     int xi = static_cast<int>(W);
     std::size_t elem_size = (dtype_code <= 2) ? 2 : 4;
     std::size_t row_bytes = W * elem_size;
     std::size_t stride_f_bytes = H * row_bytes;
-    int32_t inv_top_i32 = static_cast<int32_t>(invalid_top);
+    std::int64_t inv_top_i32 = invalid_top;
 
     parallel_for(n, [&](std::int64_t r) {
         auto& sbox = self[r];
@@ -1846,24 +1915,37 @@ void extract_wide_shoeboxes_slice_from_volume_typed(
                 int z = f - z0;
                 int vf = f - chunk_frame0;
                 bool is_rej = (rejected[vf] != 0);
+                int p_start = has_dyn_poly ? poly_offs[f] : 0;
+                int n_p = has_dyn_poly ? (poly_offs[f + 1] - p_start) : 0;
+                const int32_t* pb = (n_p >= 3) ? (poly_bboxes + 4 * f) : nullptr;
+                bool poly_hit_sb = (pb != nullptr && x1 > pb[0] && x0 < pb[1] && y1 > pb[2] && y0 < pb[3]);
+                const double* pv_ptr = poly_hit_sb ? (poly_verts + 2 * p_start) : nullptr;
                 const uint8_t* vol_f = vol_bytes + static_cast<std::size_t>(vf) * stride_f_bytes;
                 for (int y = yb; y < ye; ++y) {
-                    const void* vol_row = vol_f + static_cast<std::size_t>(y + y0) * row_bytes;
-                    const uint8_t* sm_row = static_mask + static_cast<std::size_t>(y + y0) * W;
+                    int iy = y + y0;
+                    bool poly_hit_y = (poly_hit_sb && iy >= pb[2] && iy < pb[3]);
+                    const void* vol_row = vol_f + static_cast<std::size_t>(iy) * row_bytes;
+                    const uint8_t* sm_row = static_mask + static_cast<std::size_t>(iy) * W;
                     float* sd_row = sdata + static_cast<std::size_t>(y) * s_stride_y;
                     uint8_t* smk_row = smask + static_cast<std::size_t>(y) * s_stride_y;
                     if (is_rej) {
                         for (int x = xb; x < xe; ++x) {
-                            int32_t raw_val = read_raw_pixel_i32(vol_row, x + x0, dtype_code, inv_top_i32);
+                            int32_t raw_val = read_raw_pixel_i32(vol_row, static_cast<std::size_t>(x + x0), dtype_code, inv_top_i32);
                             sd_row[x] += static_cast<float>(raw_val);
                             smk_row[x] = 0;
                         }
                     } else {
                         for (int x = xb; x < xe; ++x) {
-                            int32_t raw_val = read_raw_pixel_i32(vol_row, x + x0, dtype_code, inv_top_i32);
+                            int ix = x + x0;
+                            int32_t raw_val = read_raw_pixel_i32(vol_row, static_cast<std::size_t>(ix), dtype_code, inv_top_i32);
                             sd_row[x] += static_cast<float>(raw_val);
                             bool sv = (smk_row[x] & dials::model::Valid) != 0;
-                            bool mv = (sm_row[x + x0] != 0) && (raw_val >= tr_min) && (raw_val <= tr_max);
+                            bool mv = (sm_row[ix] != 0) && (raw_val >= tr_min) && (raw_val <= tr_max);
+                            if (mv && poly_hit_y && ix >= pb[0] && ix < pb[1]) {
+                                if (point_in_poly_even_odd(pv_ptr, n_p, static_cast<double>(ix) + 0.5, static_cast<double>(iy) + 0.5)) {
+                                    mv = false;
+                                }
+                            }
                             smk_row[x] = (mv && (z == 0 ? true : sv)) ? dials::model::Valid : 0;
                         }
                     }
@@ -1874,25 +1956,38 @@ void extract_wide_shoeboxes_slice_from_volume_typed(
                 int z = f - z0;
                 int vf = f - chunk_frame0;
                 bool is_rej = (rejected[vf] != 0);
+                int p_start = has_dyn_poly ? poly_offs[f] : 0;
+                int n_p = has_dyn_poly ? (poly_offs[f + 1] - p_start) : 0;
+                const int32_t* pb = (n_p >= 3) ? (poly_bboxes + 4 * f) : nullptr;
+                bool poly_hit_sb = (pb != nullptr && x1 > pb[0] && x0 < pb[1] && y1 > pb[2] && y0 < pb[3]);
+                const double* pv_ptr = poly_hit_sb ? (poly_verts + 2 * p_start) : nullptr;
                 const uint8_t* vol_f = vol_bytes + static_cast<std::size_t>(vf) * stride_f_bytes;
                 float* sd_z = sdata + static_cast<std::size_t>(z) * s_stride_z;
                 uint8_t* smk_z = smask + static_cast<std::size_t>(z) * s_stride_z;
                 for (int y = yb; y < ye; ++y) {
-                    const void* vol_row = vol_f + static_cast<std::size_t>(y + y0) * row_bytes;
-                    const uint8_t* sm_row = static_mask + static_cast<std::size_t>(y + y0) * W;
+                    int iy = y + y0;
+                    bool poly_hit_y = (poly_hit_sb && iy >= pb[2] && iy < pb[3]);
+                    const void* vol_row = vol_f + static_cast<std::size_t>(iy) * row_bytes;
+                    const uint8_t* sm_row = static_mask + static_cast<std::size_t>(iy) * W;
                     float* sd_row = sd_z + static_cast<std::size_t>(y) * s_stride_y;
                     uint8_t* smk_row = smk_z + static_cast<std::size_t>(y) * s_stride_y;
                     if (is_rej) {
                         for (int x = xb; x < xe; ++x) {
-                            int32_t raw_val = read_raw_pixel_i32(vol_row, x + x0, dtype_code, inv_top_i32);
+                            int32_t raw_val = read_raw_pixel_i32(vol_row, static_cast<std::size_t>(x + x0), dtype_code, inv_top_i32);
                             sd_row[x] = static_cast<float>(raw_val);
                             smk_row[x] = 0;
                         }
                     } else {
                         for (int x = xb; x < xe; ++x) {
-                            int32_t raw_val = read_raw_pixel_i32(vol_row, x + x0, dtype_code, inv_top_i32);
+                            int ix = x + x0;
+                            int32_t raw_val = read_raw_pixel_i32(vol_row, static_cast<std::size_t>(ix), dtype_code, inv_top_i32);
                             sd_row[x] = static_cast<float>(raw_val);
-                            bool mv = (sm_row[x + x0] != 0) && (raw_val >= tr_min) && (raw_val <= tr_max);
+                            bool mv = (sm_row[ix] != 0) && (raw_val >= tr_min) && (raw_val <= tr_max);
+                            if (mv && poly_hit_y && ix >= pb[0] && ix < pb[1]) {
+                                if (point_in_poly_even_odd(pv_ptr, n_p, static_cast<double>(ix) + 0.5, static_cast<double>(iy) + 0.5)) {
+                                    mv = false;
+                                }
+                            }
                             smk_row[x] = mv ? dials::model::Valid : 0;
                         }
                     }
@@ -1917,7 +2012,7 @@ void extract_wide_shoeboxes_slice_from_volume(
 {
     extract_wide_shoeboxes_slice_from_volume_typed(
         self, vol_addr, static_mask_addr, rejected_addr,
-        4, 0, tr_min, tr_max, chunk_frame0, chunk_frame1, H, W, valid_flags_addr
+        4, 0, tr_min, tr_max, chunk_frame0, chunk_frame1, H, W, valid_flags_addr, boost::python::object()
     );
 }
 
@@ -2302,6 +2397,65 @@ void parallel_check_overloads_single_panel(
     });
 }
 
+void parallel_populate_spot_shoeboxes(
+    dials::af::ref<Shoebox<ProfileFloatType>> self,
+    std::size_t pix_spot_addr,
+    std::size_t pix_coords_addr,
+    std::size_t pix_vals_addr,
+    std::size_t n_pixels,
+    int zstart,
+    int mask_code)
+{
+    const int64_t* pix_spot = reinterpret_cast<const int64_t*>(pix_spot_addr);
+    const int64_t* pix_coords = reinterpret_cast<const int64_t*>(pix_coords_addr);
+    const float* pix_vals = reinterpret_cast<const float*>(pix_vals_addr);
+    uint8_t m_fg_val = static_cast<uint8_t>(mask_code);
+    std::int64_t n = static_cast<std::int64_t>(self.size());
+
+    // Step 1: Allocate all shoeboxes in parallel across CPU threads
+    parallel_for(n, [&](std::int64_t r) {
+        auto& sb = self[r];
+        auto b = sb.bbox;
+        int xs = b[1] - b[0];
+        int ys = b[3] - b[2];
+        int zs = b[5] - b[4];
+        if (xs > 0 && ys > 0 && zs > 0 && !sb.flat) {
+            dials::af::c_grid<3> grid(zs, ys, xs);
+            sb.data = dials::af::versa<ProfileFloatType, dials::af::c_grid<3>>(grid, 0.0f);
+            sb.mask = dials::af::versa<uint8_t, dials::af::c_grid<3>>(grid, 0);
+            sb.background = dials::af::versa<ProfileFloatType, dials::af::c_grid<3>>(grid, 0.0f);
+        } else {
+            sb.allocate_data();
+            sb.allocate_background();
+        }
+    });
+
+    if (n_pixels == 0 || n == 0) return;
+
+    // Step 2: Check if pix_spot is non-decreasing; if so, scatter in parallel by spot ranges,
+    // otherwise group pixel indices per spot or scatter directly.
+    // Note: since each pixel (z, y, x) is unique in its spot's shoebox, even arbitrary order
+    // writes to distinct voxel addresses!
+    std::int64_t m_pix = static_cast<std::int64_t>(n_pixels);
+    parallel_for(m_pix, [&](std::int64_t p) {
+        int64_t s = pix_spot[p];
+        if (s < 0 || s >= n) return;
+        auto& sb = self[s];
+        auto b = sb.bbox;
+        int xs = b[1] - b[0];
+        int ys = b[3] - b[2];
+        int zs = b[5] - b[4];
+        int kk = static_cast<int>(pix_coords[3 * p] + zstart) - b[4];
+        int jj = static_cast<int>(pix_coords[3 * p + 1]) - b[2];
+        int ii = static_cast<int>(pix_coords[3 * p + 2]) - b[0];
+        if (kk >= 0 && kk < zs && jj >= 0 && jj < ys && ii >= 0 && ii < xs) {
+            std::size_t off = (static_cast<std::size_t>(kk) * static_cast<std::size_t>(ys) + static_cast<std::size_t>(jj)) * static_cast<std::size_t>(xs) + static_cast<std::size_t>(ii);
+            sb.data.begin()[off] = pix_vals[p];
+            sb.mask.begin()[off] = m_fg_val;
+        }
+    }, 4096);
+}
+
 // 7. Parallel GaussianRS profile fitting and modelling (zero per-reflection heap allocations, zero inner-loop erf)
 struct PanelTransformInfo {
     scitbx::vec3<double> origin;
@@ -2311,6 +2465,8 @@ struct PanelTransformInfo {
     double px_y;
     int img_w;
     int img_h;
+    int raw_off_x;
+    int raw_off_y;
     bool is_pure_simple;
     bool is_pure_parallax;
 };
@@ -2327,6 +2483,8 @@ inline std::vector<PanelTransformInfo> extract_panel_transform_infos(const dxtbx
         infos[p].px_y = pan.get_pixel_size()[1];
         infos[p].img_w = static_cast<int>(pan.get_image_size()[0]);
         infos[p].img_h = static_cast<int>(pan.get_image_size()[1]);
+        infos[p].raw_off_x = static_cast<int>(pan.get_raw_image_offset()[0]);
+        infos[p].raw_off_y = static_cast<int>(pan.get_raw_image_offset()[1]);
         auto strat = pan.get_px_mm_strategy();
         bool is_parallax = (dynamic_cast<const dxtbx::model::ParallaxCorrectedPxMmStrategy*>(strat.get()) != nullptr);
         bool is_offset = (dynamic_cast<const dxtbx::model::OffsetPxMmStrategy*>(strat.get()) != nullptr);
@@ -3827,7 +3985,7 @@ struct ParallelGaussianRS : public dials::algorithms::GaussianRSProfileModeller 
         std::size_t img_h = extract<std::size_t>(params[11]);
         std::size_t img_w = extract<std::size_t>(params[12]);
         int vol_dtype_code = extract<int>(params[13]);
-        int vol_invalid_top = extract<int>(params[14]);
+        std::int64_t vol_invalid_top = extract<std::int64_t>(params[14]);
         double saturation = extract<double>(params[15]);
         double delta_b = extract<double>(params[16]);
         double valid_fg_threshold = extract<double>(params[17]);
@@ -3842,6 +4000,9 @@ struct ParallelGaussianRS : public dials::algorithms::GaussianRSProfileModeller 
         std::size_t cache_id = extract<std::size_t>(params[26]);
         std::size_t prof_begin = extract<std::size_t>(params[27]);
         std::size_t prof_end = extract<std::size_t>(params[28]);
+        std::size_t poly_offs_addr = (boost::python::len(params) > 29) ? static_cast<std::size_t>(extract<std::size_t>(params[29])) : std::size_t(0);
+        std::size_t poly_bboxes_addr = (boost::python::len(params) > 30) ? static_cast<std::size_t>(extract<std::size_t>(params[30])) : std::size_t(0);
+        std::size_t poly_verts_addr = (boost::python::len(params) > 31) ? static_cast<std::size_t>(extract<std::size_t>(params[31])) : std::size_t(0);
 
         std::int64_t n = static_cast<std::int64_t>(slab_ind.size());
         if (n <= 0) return;
@@ -3849,6 +4010,10 @@ struct ParallelGaussianRS : public dials::algorithms::GaussianRSProfileModeller 
         const void* vol_raw = reinterpret_cast<const void*>(vol_addr);
         const uint8_t* static_mask = reinterpret_cast<const uint8_t*>(static_mask_addr);
         const uint8_t* rejected = reinterpret_cast<const uint8_t*>(rejected_addr);
+        const int32_t* poly_offs = reinterpret_cast<const int32_t*>(poly_offs_addr);
+        const int32_t* poly_bboxes = reinterpret_cast<const int32_t*>(poly_bboxes_addr);
+        const double* poly_verts = reinterpret_cast<const double*>(poly_verts_addr);
+        bool has_dyn_poly = (poly_offs != nullptr && poly_bboxes != nullptr && poly_verts != nullptr);
         std::size_t frame_stride = img_h * img_w;
         int H = static_cast<int>(img_h);
         int W = static_cast<int>(img_w);
@@ -4000,30 +4165,50 @@ struct ParallelGaussianRS : public dials::algorithms::GaussianRSProfileModeller 
                     float* bg_ptr = sc.sb_bg.data();
                     uint8_t* m_ptr = sc.sb_mask.data();
                     std::size_t fl = flags_col[r];
+                    std::size_t p_idx = panel_col[r];
+                    const dxtbx::model::Panel& panel = detector[p_idx];
+                    const PanelTransformInfo& pinfo = panel_infos[p_idx];
+                    int p_w = pinfo.img_w;
+                    int p_h = pinfo.img_h;
+                    int raw_off_x = pinfo.raw_off_x;
+                    int raw_off_y = pinfo.raw_off_y;
 
                     // Step A: Extract shoebox from volume + overload check
                     bool ovl = false;
                     for (int kz = 0; kz < nz; ++kz) {
-                        int f_rel = (z0 + kz) - frame0;
+                        int f_abs = z0 + kz;
+                        int f_rel = f_abs - frame0;
                         bool f_rej = rejected[f_rel] != 0;
+                        int p_start = has_dyn_poly ? poly_offs[f_abs] : 0;
+                        int n_p = has_dyn_poly ? (poly_offs[f_abs + 1] - p_start) : 0;
+                        const int32_t* pb = (n_p >= 3) ? (poly_bboxes + 4 * f_abs) : nullptr;
+                        int x0_raw = x0 + raw_off_x;
+                        int x1_raw = x1 + raw_off_x;
+                        int y0_raw = y0 + raw_off_y;
+                        int y1_raw = y1 + raw_off_y;
+                        bool poly_hit_sb = (pb != nullptr && x1_raw > pb[0] && x0_raw < pb[1] && y1_raw > pb[2] && y0_raw < pb[3]);
+                        const double* pv_ptr = poly_hit_sb ? (poly_verts + 2 * p_start) : nullptr;
                         std::size_t f_base = static_cast<std::size_t>(f_rel) * frame_stride;
                         std::size_t z_off = static_cast<std::size_t>(kz) * slice_sz;
                         for (int ky = 0; ky < ny; ++ky) {
-                            int iy = y0 + ky;
+                            int iy_loc = y0 + ky;
+                            int iy = iy_loc + raw_off_y;
                             std::size_t y_off = z_off + static_cast<std::size_t>(ky) * static_cast<std::size_t>(nx);
-                            if (iy < 0 || iy >= H) {
+                            if (iy_loc < 0 || iy_loc >= p_h || iy < 0 || iy >= H) {
                                 for (int kx = 0; kx < nx; ++kx) {
                                     d_ptr[y_off + kx] = 0.0f;
                                     m_ptr[y_off + kx] = 0;
                                 }
                                 continue;
                             }
+                            bool poly_hit_y = (poly_hit_sb && iy >= pb[2] && iy < pb[3]);
                             std::size_t row_base = f_base + static_cast<std::size_t>(iy) * img_w;
                             const uint8_t* sm_row = static_mask + static_cast<std::size_t>(iy) * img_w;
                             for (int kx = 0; kx < nx; ++kx) {
-                                int ix = x0 + kx;
+                                int ix_loc = x0 + kx;
+                                int ix = ix_loc + raw_off_x;
                                 std::size_t out_idx = y_off + static_cast<std::size_t>(kx);
-                                if (ix < 0 || ix >= W) {
+                                if (ix_loc < 0 || ix_loc >= p_w || ix < 0 || ix >= W) {
                                     d_ptr[out_idx] = 0.0f;
                                     m_ptr[out_idx] = 0;
                                 } else {
@@ -4042,6 +4227,11 @@ struct ParallelGaussianRS : public dials::algorithms::GaussianRSProfileModeller 
                                     }
                                     d_ptr[out_idx] = fv;
                                     bool valid = (!f_rej) && (sm_row[ix] != 0) && (pv >= tr_min) && (pv <= tr_max);
+                                    if (valid && poly_hit_y && ix >= pb[0] && ix < pb[1]) {
+                                        if (point_in_poly_even_odd(pv_ptr, n_p, static_cast<double>(ix) + 0.5, static_cast<double>(iy) + 0.5)) {
+                                            valid = false;
+                                        }
+                                    }
                                     if (fv > sat_f) {
                                         valid = false;
                                         ovl = true;
@@ -4056,9 +4246,6 @@ struct ParallelGaussianRS : public dials::algorithms::GaussianRSProfileModeller 
                     }
 
                     // Step B: 3D GaussianRS shoebox mask
-                    std::size_t p_idx = panel_col[r];
-                    const dxtbx::model::Panel& panel = detector[p_idx];
-                    const PanelTransformInfo& pinfo = panel_infos[p_idx];
                     double frame = xyzcal_px_col[r][2];
                     double phi = phi0 + (frame - scan_index0) * dphi;
                     vec3<double> s1_r = s1_col[r];
@@ -4469,26 +4656,35 @@ struct ParallelGaussianRS : public dials::algorithms::GaussianRSProfileModeller 
                         xyzobs_px_val_col[r] = vec3<double>(cx, cy, cz);
                         xyzobs_px_var_col[r] = vec3<double>(vx, vy, vz);
 
-                        double mx = cx * px_size_x;
-                        double my = cy * px_size_y;
+                        double p_px_x = pinfo.px_x;
+                        double p_px_y = pinfo.px_y;
+                        double mx = cx * p_px_x;
+                        double my = cy * p_px_y;
                         if (px2mm_mode == 1) {
-                            vec3<double> s1_c = origin + mx * fast_axis + my * slow_axis;
+                            vec3<double> p_fast = pinfo.fast;
+                            vec3<double> p_slow = pinfo.slow;
+                            vec3<double> p_orig = pinfo.origin;
+                            vec3<double> p_n_vec = p_fast.cross(p_slow);
+                            if (p_orig * p_n_vec < 0.0) {
+                                p_n_vec = -p_n_vec;
+                            }
+                            vec3<double> s1_c = p_orig + mx * p_fast + my * p_slow;
                             double slen = s1_c.length();
                             if (slen > 0.0) {
                                 vec3<double> s1_n = s1_c * (1.0 / slen);
-                                double cos_t = s1_n * n_vec;
+                                double cos_t = s1_n * p_n_vec;
                                 if (mu > 0.0 && cos_t != 0.0) {
                                     double inv_mu = 1.0 / mu;
                                     double t0_over_cos_t = t0 / cos_t;
                                     double atten_o = inv_mu - (t0_over_cos_t + inv_mu) * std::exp(-mu * t0_over_cos_t);
-                                    mx -= (s1_n * fast_axis) * atten_o;
-                                    my -= (s1_n * slow_axis) * atten_o;
+                                    mx -= (s1_n * p_fast) * atten_o;
+                                    my -= (s1_n * p_slow) * atten_o;
                                 }
                             }
                         }
                         double mz = (dphi == 0.0 && phi0 == 0.0) ? 0.0 : (phi0 + (cz - arr0) * dphi);
                         xyzobs_mm_val_col[r] = vec3<double>(mx, my, mz);
-                        xyzobs_mm_var_col[r] = vec3<double>(vx * px_size_x2, vy * px_size_y2, vz * osc_w2);
+                        xyzobs_mm_var_col[r] = vec3<double>(vx * p_px_x * p_px_x, vy * p_px_y * p_px_y, vz * osc_w2);
                     }
 
                     // Step F: GaussianRS Transform / Profile Modelling / Profile Fitting
@@ -4693,6 +4889,11 @@ struct ParallelGaussianRS : public dials::algorithms::GaussianRSProfileModeller 
                 self->n_reflections_[idx] += tot_n;
             }
         }
+
+        // Release per-thread scratch (~128-256 MB) before the mode 3 fitting parallel_for
+        std::vector<ThreadSlabScratch>().swap(thread_scratch);
+        std::vector<std::vector<std::vector<double>>>().swap(thread_data);
+        std::vector<std::vector<std::size_t>>().swap(thread_n_refl);
 
         if (self != nullptr && mode == 3) {
             std::size_t end_idx = std::min(prof_end, self->data_.size());
@@ -5580,6 +5781,7 @@ BOOST_PYTHON_MODULE(_shoebox_pack_ext)
     def("parallel_deallocate_shoeboxes", &dials_gpu::parallel_deallocate_shoeboxes);
     def("apply_pedestal_gain_shoeboxes", &dials_gpu::apply_pedestal_gain_shoeboxes);
     def("parallel_check_overloads_single_panel", &dials_gpu::parallel_check_overloads_single_panel);
+    def("parallel_populate_spot_shoeboxes", &dials_gpu::parallel_populate_spot_shoeboxes);
     def("parallel_fit_multi", &dials_gpu::parallel_fit_multi);
     def("parallel_model_multi", &dials_gpu::parallel_model_multi);
     def("create_transform_cache", &dials_gpu::create_transform_cache);

@@ -690,7 +690,7 @@ def build_shoeboxes_from_gpu_spots(
         if K_out == 0:
             return flex.shoebox()
 
-    # Create flex.shoebox(panel, bbox, allocate=True)
+    # Create flex.shoebox(panel, bbox, allocate=False) and populate in parallel in C++
     panel_np = np.ascontiguousarray(panel_t.detach().cpu().numpy(), dtype=np.uint64)
     bbox_np = np.ascontiguousarray(bbox_t.detach().cpu().numpy(), dtype=np.int32)
     panel_flex = flumpy.from_numpy(panel_np)
@@ -703,6 +703,33 @@ def build_shoeboxes_from_gpu_spots(
         flumpy.from_numpy(np.ascontiguousarray(bbox_np[:, 4])),
         flumpy.from_numpy(np.ascontiguousarray(bbox_np[:, 5])),
     )
+    try:
+        from dials_gpu.integration import _shoebox_pack_ext
+
+        if hasattr(_shoebox_pack_ext, "parallel_populate_spot_shoeboxes"):
+            shoeboxes = flex.shoebox(panel_flex, bbox_flex, allocate=False)
+            pix_spot_np = np.ascontiguousarray(
+                pixel_spot_idx.detach().cpu().numpy(), dtype=np.int64
+            )
+            pix_coords_np = np.ascontiguousarray(
+                pixel_coords.detach().cpu().numpy(), dtype=np.int64
+            )
+            pix_vals_np = np.ascontiguousarray(
+                pixel_values_f32.detach().cpu().numpy(), dtype=np.float32
+            )
+            _shoebox_pack_ext.parallel_populate_spot_shoeboxes(
+                shoeboxes,
+                int(pix_spot_np.ctypes.data),
+                int(pix_coords_np.ctypes.data),
+                int(pix_vals_np.ctypes.data),
+                int(pix_spot_np.shape[0]),
+                int(zstart),
+                int(MaskCode.Valid | MaskCode.Foreground),
+            )
+            return shoeboxes
+    except Exception:
+        pass
+
     shoeboxes = flex.shoebox(panel_flex, bbox_flex, allocate=True)
 
     # Compute sparse foreground offsets on GPU and populate flat buffers on CPU

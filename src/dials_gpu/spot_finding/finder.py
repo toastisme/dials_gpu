@@ -76,11 +76,13 @@ ext_logger = logging.getLogger("dials.extensions.dispersion_spotfinder_threshold
 
 _BSHUF_LIB = None
 _BSHUF_BATCH_EXT = None
+_LZ4_LIB = None
+_LZ4_BATCH_EXT = None
 _CBF_READ_FN = None
 _BSHUF_POOL: ThreadPoolExecutor | None = None
 _HDF5_GPU_VOLUME_CACHE: OrderedDict[tuple, torch.Tensor] = OrderedDict()
 _HDF5_GPU_MASK_CACHE: OrderedDict[tuple, torch.Tensor] = OrderedDict()
-_HDF5_COMPRESSED_CACHE: OrderedDict[tuple, tuple[list[bytes], int, int, np.dtype]] = OrderedDict()
+_HDF5_COMPRESSED_CACHE: OrderedDict[tuple, tuple[list[bytes], int, int, np.dtype, int]] = OrderedDict()
 _BASE_STATIC_MASK_GPU_CACHE: OrderedDict[tuple, list[torch.Tensor]] = OrderedDict()
 _PINNED_HOST_VOL_CACHE: dict[tuple, torch.Tensor] = {}
 _PINNED_HOST_VOL_TAG: dict[tuple, tuple] = {}
@@ -204,6 +206,92 @@ def _get_bshuf_batch_ext():
         bshuf_ptr = ctypes.cast(bshuf_fn, ctypes.c_void_p).value
         _BSHUF_BATCH_EXT = (bshuf_ptr, fn_i32, fn_pread, fn_direct)
         return _BSHUF_BATCH_EXT
+    except Exception:
+        return None
+
+
+def _get_lz4_decompress():
+    global _LZ4_LIB
+    if _LZ4_LIB is not None:
+        return _LZ4_LIB
+    if hdf5plugin is None:
+        return None
+    try:
+        plugin_dir = os.path.join(os.path.dirname(hdf5plugin.__file__), "plugins")
+        lib_path = os.path.join(plugin_dir, "libh5lz4.so")
+        if not os.path.exists(lib_path):
+            return None
+        lib = ctypes.CDLL(lib_path)
+        fn = lib.LZ4_decompress_safe
+        fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        fn.restype = ctypes.c_int
+        _LZ4_LIB = fn
+        return _LZ4_LIB
+    except Exception:
+        return None
+
+
+def _get_lz4_batch_ext():
+    global _LZ4_BATCH_EXT
+    if _LZ4_BATCH_EXT is not None:
+        return _LZ4_BATCH_EXT
+    lz4_fn = _get_lz4_decompress()
+    if lz4_fn is None:
+        return None
+    try:
+        so_path = os.path.join(os.path.dirname(__file__), "_cbf_read_ext.so")
+        if not os.path.exists(so_path):
+            return None
+        lib = ctypes.CDLL(so_path)
+        fn_i32 = lib.lz4_decode_batch_i32
+        fn_i32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_int,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        fn_i32.restype = ctypes.c_int
+
+        fn_pread = lib.lz4_pread_direct_batch
+        fn_pread.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_int,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        fn_pread.restype = ctypes.c_int
+
+        fn_direct = lib.lz4_decode_direct_batch
+        fn_direct.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_int,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        fn_direct.restype = ctypes.c_int
+
+        lz4_ptr = ctypes.cast(lz4_fn, ctypes.c_void_p).value
+        _LZ4_BATCH_EXT = (lz4_ptr, fn_i32, fn_pread, fn_direct)
+        return _LZ4_BATCH_EXT
     except Exception:
         return None
 
@@ -511,38 +599,42 @@ def _hdf5_read_chunks_parallel(pieces) -> list[bytes] | None:
 
 def _hdf5_get_chunks(path: str, layout, z0: int, B: int):
     """
-    `(chunks, pieces)` for frames [z0, z0 + B): `chunks` is the list of compressed
-    bitshuffle-LZ4 frames (from the host cache or read directly), or None when the data
-    are stored any other way, in which case `pieces` (see `_hdf5_pieces`) is set for
-    h5py reads. Raises if the frames cannot be located.
+    `(chunks, pieces, filter_id)` for frames [z0, z0 + B): `chunks` is the list of compressed
+    bitshuffle-LZ4 (32008) or HDF5-LZ4 (32004) frames (from the host cache or read directly),
+    or None when the data are stored any other way, in which case `pieces` (see `_hdf5_pieces`)
+    is set for h5py reads. Raises if the frames cannot be located.
     """
     H, W, dtype, _, _ = layout
     comp_key = (path, z0, B)
     bshuf_fn = _get_bshuf_decompress()
+    lz4_ext = _get_lz4_batch_ext()
     comp_entry = _HDF5_COMPRESSED_CACHE.get(comp_key)
-    if comp_entry is not None and bshuf_fn is not None:
-        _HDF5_COMPRESSED_CACHE.move_to_end(comp_key)
-        return comp_entry[0], None
+    if comp_entry is not None:
+        fid = comp_entry[4] if len(comp_entry) > 4 else 32008
+        if (fid == 32008 and bshuf_fn is not None) or (fid == 32004 and lz4_ext is not None):
+            _HDF5_COMPRESSED_CACHE.move_to_end(comp_key)
+            return comp_entry[0], None, fid
     pieces = _hdf5_pieces(layout, z0, B)
     if pieces is None:
         raise ValueError("frames not found")
-    if bshuf_fn is not None and all(
-        d.chunks == (1, H, W)
-        and d.id.get_create_plist().get_nfilters() == 1
-        and d.id.get_create_plist().get_filter(0)[0] == 32008
-        for _, d, _, _ in pieces
-    ):
-        chunks = _hdf5_read_chunks_parallel(pieces)
-        if chunks is None:
-            chunks = []
-            for _, d, s0, n in pieces:
-                did = d.id
-                chunks.extend(did.read_direct_chunk((s0 + i, 0, 0))[1] for i in range(n))
-        if len(_HDF5_COMPRESSED_CACHE) >= 100:
-            _HDF5_COMPRESSED_CACHE.popitem(last=False)
-        _HDF5_COMPRESSED_CACHE[comp_key] = (chunks, H, W, dtype)
-        return chunks, None
-    return None, pieces
+    for target_fid, ok_fn in ((32008, bshuf_fn), (32004, lz4_ext)):
+        if ok_fn is not None and all(
+            d.chunks == (1, H, W)
+            and d.id.get_create_plist().get_nfilters() == 1
+            and d.id.get_create_plist().get_filter(0)[0] == target_fid
+            for _, d, _, _ in pieces
+        ):
+            chunks = _hdf5_read_chunks_parallel(pieces)
+            if chunks is None:
+                chunks = []
+                for _, d, s0, n in pieces:
+                    did = d.id
+                    chunks.extend(did.read_direct_chunk((s0 + i, 0, 0))[1] for i in range(n))
+            if len(_HDF5_COMPRESSED_CACHE) >= 100:
+                _HDF5_COMPRESSED_CACHE.popitem(last=False)
+            _HDF5_COMPRESSED_CACHE[comp_key] = (chunks, H, W, dtype, target_fid)
+            return chunks, None, target_fid
+    return None, pieces, 0
 
 
 def _bshuf_decompress_one(chunk: bytes, dst_ptr: int, n_elems: int, elem_size: int) -> None:
@@ -557,11 +649,11 @@ def _bshuf_decompress_one(chunk: bytes, dst_ptr: int, n_elems: int, elem_size: i
 
 def try_read_hdf5_raw_frames(imageset, slice_start: int, slice_len: int, dst: torch.Tensor):
     """
-    Decompress frames of a bitshuffle-LZ4 HDF5 sequence into `dst` *without* converting
-    them: `dst` is a flat pinned tensor whose storage receives `B * H * W` values of the
-    file's own 2- or 4-byte integer type. Returns `(dtype, invalid_top)` (the caller widens
-    to int32 and applies `map_invalid_pixels_gpu`), or None if the data are not stored as
-    one bitshuffle-LZ4 chunk per frame, in which case nothing was written.
+    Decompress frames of a bitshuffle-LZ4 (32008) or HDF5-LZ4 (32004) HDF5 sequence into `dst`
+    *without* converting them: `dst` is a flat pinned tensor whose storage receives `B * H * W`
+    values of the file's own 2- or 4-byte integer type. Returns `(dtype, invalid_top)` (the
+    caller widens to int32 and applies `map_invalid_pixels_gpu`), or None if the data are not
+    stored as one compressed chunk per frame, in which case nothing was written.
     Used by the spot-finding pipeline to move the conversion off the CPU: for 16-bit
     data this also halves the host-to-device transfer.
     """
@@ -576,7 +668,7 @@ def try_read_hdf5_raw_frames(imageset, slice_start: int, slice_len: int, dst: to
     if dtype.itemsize not in (2, 4) or dst.numel() * dst.element_size() < B * H * W * dtype.itemsize:
         return None
     try:
-        chunks, _ = _hdf5_get_chunks(path, layout, z0, B)
+        chunks, _, fid = _hdf5_get_chunks(path, layout, z0, B)
     except Exception:
         return None
     if chunks is None:
@@ -584,15 +676,15 @@ def try_read_hdf5_raw_frames(imageset, slice_start: int, slice_len: int, dst: to
     n_elems = H * W
     elem_size = dtype.itemsize
     base = dst.data_ptr()
-    batch_ext = _get_bshuf_batch_ext()
+    batch_ext = _get_lz4_batch_ext() if fid == 32004 else _get_bshuf_batch_ext()
     if batch_ext is not None:
-        bshuf_ptr, _, _, fn_direct = batch_ext
+        fn_ptr, _, _, fn_direct = batch_ext
         c_ptrs = (ctypes.c_void_p * B)(
             *(ctypes.cast(ctypes.c_char_p(c), ctypes.c_void_p).value for c in chunks)
         )
         c_lens = (ctypes.c_size_t * B)(*(len(c) for c in chunks))
         rc = fn_direct(
-            bshuf_ptr,
+            fn_ptr,
             c_ptrs,
             c_lens,
             B,
@@ -603,6 +695,8 @@ def try_read_hdf5_raw_frames(imageset, slice_start: int, slice_len: int, dst: to
         )
         if rc == 0:
             return dtype, top
+    if fid != 32008:
+        return None
     list(
         _get_bshuf_pool().map(
             lambda i: _bshuf_decompress_one(chunks[i], base + i * n_elems * elem_size, n_elems, elem_size),
@@ -622,9 +716,9 @@ def _try_read_hdf5_slab_frames_into(
     """
     Fast batch HDF5 frame reader for slabbed volume integration.
     When `dst_slice.dtype == layout_dtype` (e.g. uint16 for 16-bit Eiger/Pilatus HDF5) and
-    `not cache_compressed`, uses `bshuf_pread_direct_batch` in C++ to `pread` and decompress
-    bitshuffle-LZ4 chunks directly into `dst_slice` without Python chunk allocations or
-    full-frame int32 widening passes. Also supports int32 `dst_slice` via `bshuf_decode_batch_i32`.
+    `not cache_compressed`, uses `bshuf_pread_direct_batch` or `lz4_pread_direct_batch` in C++
+    to `pread` and decompress bitshuffle-LZ4 (32008) or HDF5-LZ4 (32004) chunks directly into
+    `dst_slice` without Python chunk allocations or full-frame int32 widening passes.
     """
     if count <= 0:
         return True
@@ -639,16 +733,16 @@ def _try_read_hdf5_slab_frames_into(
     dtype_code = _dtype_to_bshuf_code(dtype)
     if dtype_code == 0:
         return False
-    batch_ext = _get_bshuf_batch_ext()
+    bshuf_ext = _get_bshuf_batch_ext()
+    lz4_ext = _get_lz4_batch_ext()
     n_thr = max(2, min(32, CPU_COUNT))
 
-    # Fast path 1: C++ pread + direct bshuf into native-dtype dst_slice (no int32 widening)
+    # Fast path 1: C++ pread + direct bshuf/lz4 into native-dtype dst_slice (no int32 widening)
     if (
         not cache_compressed
         and dst_slice.dtype == dtype
-        and batch_ext is not None
+        and (bshuf_ext is not None or lz4_ext is not None)
     ):
-        bshuf_ptr, _, fn_pread, _ = batch_ext
         try:
             for p0 in range(0, count, 64):
                 B = min(64, count - p0)
@@ -659,6 +753,7 @@ def _try_read_hdf5_slab_frames_into(
                 szs = (ctypes.c_size_t * B)()
                 k = 0
                 z_cursor = cur_z0
+                slab_fid = None
                 for v0, seg_n, fpath, dname, s0 in segments:
                     if z_cursor >= cur_end:
                         break
@@ -671,9 +766,12 @@ def _try_read_hdf5_slab_frames_into(
                     if (
                         dset.chunks != (1, H, W)
                         or dset.id.get_create_plist().get_nfilters() != 1
-                        or dset.id.get_create_plist().get_filter(0)[0] != 32008
                     ):
-                        raise ValueError("not bshuf")
+                        raise ValueError("not 1-filter per-frame chunk")
+                    fid = int(dset.id.get_create_plist().get_filter(0)[0])
+                    if fid not in (32008, 32004) or (slab_fid is not None and fid != slab_fid):
+                        raise ValueError("unsupported or mixed filter")
+                    slab_fid = fid
                     fd = _raw_fd(fpath)
                     did = dset.id
                     src_start = s0 + (z_cursor - v0)
@@ -686,14 +784,18 @@ def _try_read_hdf5_slab_frames_into(
                         szs[k] = int(info.size)
                         k += 1
                     z_cursor += take
-                if k != B:
+                if k != B or slab_fid is None:
                     raise ValueError("incomplete chunk list")
+                ext_use = lz4_ext if slab_fid == 32004 else bshuf_ext
+                if ext_use is None:
+                    raise ValueError("decoder unavailable")
+                fn_ptr, _, fn_pread, _ = ext_use
                 out_ptr = dst_slice[p0 : p0 + B].ctypes.data
                 rc = fn_pread(
-                    bshuf_ptr, fds, offs, szs, B, n_elems, elem_size, out_ptr, n_thr
+                    fn_ptr, fds, offs, szs, B, n_elems, elem_size, out_ptr, n_thr
                 )
                 if rc != 0:
-                    raise RuntimeError(f"bshuf_pread_direct_batch failed ({rc})")
+                    raise RuntimeError(f"pread_direct_batch failed ({rc})")
             return True
         except Exception:
             pass
@@ -702,17 +804,18 @@ def _try_read_hdf5_slab_frames_into(
     try:
         for p0 in range(0, count, 64):
             B = min(64, count - p0)
-            chunks, pieces = _hdf5_get_chunks(path, layout, z0 + p0, B)
+            chunks, pieces, fid = _hdf5_get_chunks(path, layout, z0 + p0, B)
             sub_dst = dst_slice[p0 : p0 + B]
             if chunks is not None:
+                batch_ext = lz4_ext if fid == 32004 else bshuf_ext
                 if dst_slice.dtype == dtype and batch_ext is not None:
-                    bshuf_ptr, _, _, fn_direct = batch_ext
+                    fn_ptr, _, _, fn_direct = batch_ext
                     c_ptrs = (ctypes.c_void_p * B)(
                         *(ctypes.cast(ctypes.c_char_p(c), ctypes.c_void_p).value for c in chunks)
                     )
                     c_lens = (ctypes.c_size_t * B)(*(len(c) for c in chunks))
                     rc = fn_direct(
-                        bshuf_ptr,
+                        fn_ptr,
                         c_ptrs,
                         c_lens,
                         B,
@@ -724,13 +827,13 @@ def _try_read_hdf5_slab_frames_into(
                     if rc == 0:
                         continue
                 if dst_slice.dtype == np.int32 and batch_ext is not None:
-                    bshuf_ptr, fn_i32, _, _ = batch_ext
+                    fn_ptr, fn_i32, _, _ = batch_ext
                     c_ptrs = (ctypes.c_void_p * B)(
                         *(ctypes.cast(ctypes.c_char_p(c), ctypes.c_void_p).value for c in chunks)
                     )
                     c_lens = (ctypes.c_size_t * B)(*(len(c) for c in chunks))
                     rc = fn_i32(
-                        bshuf_ptr,
+                        fn_ptr,
                         c_ptrs,
                         c_lens,
                         B,
@@ -742,7 +845,7 @@ def _try_read_hdf5_slab_frames_into(
                     )
                     if rc == 0:
                         continue
-                if dst_slice.dtype != np.int32:
+                if dst_slice.dtype != np.int32 or fid != 32008:
                     return False
                 direct = elem_size == 4
                 out_base = sub_dst.ctypes.data
@@ -793,8 +896,8 @@ def _try_load_hdf5_raw_volume_gpu(
     `(B, H, W)` tensor with the same values dxtbx's `get_raw_data` gives:
     - Tier-1 LRU cache: keeps up to 8 decoded volumes on GPU VRAM for short sweeps
       (zero-overhead RL parameter sweeps).
-    - Tier-2 LRU cache: keeps up to 100 compressed bitshuffle-LZ4 chunk lists in host RAM.
-    - Direct HDF5 chunk read + multithreaded bshuf_decompress_lz4 into contiguous memory,
+    - Tier-2 LRU cache: keeps up to 100 compressed bitshuffle-LZ4 / HDF5-LZ4 chunk lists in host RAM.
+    - Direct HDF5 chunk read + multithreaded bshuf/lz4 decompression into contiguous memory,
       for a plain or virtual `/entry/data/data` (single or multiple source files) and for
       DECTRIS master files with `data_NNNNNN` links. Other compressions fall back to
       h5py slice reads.
@@ -818,7 +921,7 @@ def _try_load_hdf5_raw_volume_gpu(
 
     comp_key = (path, z0, B)
     try:
-        chunks, pieces = _hdf5_get_chunks(path, layout, z0, B)
+        chunks, pieces, fid = _hdf5_get_chunks(path, layout, z0, B)
     except Exception:
         return None
 
@@ -856,16 +959,19 @@ def _try_load_hdf5_raw_volume_gpu(
             elem_size = int(dtype.itemsize)
             n_elems = H * W
             dtype_code = _dtype_to_bshuf_code(dtype)
-            batch_ext = _get_bshuf_batch_ext() if dtype_code != 0 else None
+            if dtype_code != 0:
+                batch_ext = _get_lz4_batch_ext() if fid == 32004 else _get_bshuf_batch_ext()
+            else:
+                batch_ext = None
             decoded_fast = False
             if batch_ext is not None:
-                bshuf_ptr, fn_i32, _, _ = batch_ext
+                fn_ptr, fn_i32, _, _ = batch_ext
                 c_ptrs = (ctypes.c_void_p * B)(
                     *(ctypes.cast(ctypes.c_char_p(c), ctypes.c_void_p).value for c in chunks)
                 )
                 c_lens = (ctypes.c_size_t * B)(*(len(c) for c in chunks))
                 rc = fn_i32(
-                    bshuf_ptr,
+                    fn_ptr,
                     c_ptrs,
                     c_lens,
                     B,
@@ -878,6 +984,8 @@ def _try_load_hdf5_raw_volume_gpu(
                 if rc == 0:
                     decoded_fast = True
             if not decoded_fast:
+                if fid != 32008:
+                    return None
                 direct = elem_size == 4  # int32 / uint32 decompress straight into int32
                 out_base = out_np.ctypes.data
 
@@ -2019,20 +2127,38 @@ class ExtractSpotsGPU:
                         slab_start + i + function._image_range_start, deg=True
                     )
                     ext = function._masker.project_extrema(function._detector, angle)
-                    if any(len(e) > 0 for e in ext):
-                        dyn_mask_tuple = function._masker.get_mask(
-                            function._detector, angle
-                        )
-                        if len(dyn_mask_tuple[0]) > 0:
+                    if len(ext) > 0 and len(ext[0]) >= 3:
+                        pts = flumpy.to_numpy(ext[0])
+                        x0 = max(0, int(math.floor(float(pts[:, 0].min()))))
+                        y0 = max(0, int(math.floor(float(pts[:, 1].min()))))
+                        x1 = min(W, int(math.floor(float(pts[:, 0].max()))) + 1)
+                        y1 = min(H, int(math.floor(float(pts[:, 1].max()))) + 1)
+                        if x0 < x1 and y0 < y1:
                             if not cloned_mask and mask_vol is base_mask_vol:
                                 mask_vol = base_mask_vol.clone()
                                 cloned_mask = True
-                            dm_t = flex_to_tensor(
-                                dyn_mask_tuple[0],
-                                device=self.device,
-                                dtype=torch.bool,
+                            xs = (
+                                torch.arange(x0, x1, device=self.device, dtype=torch.float64)
+                                + 0.5
+                            ).unsqueeze(0)
+                            ys = (
+                                torch.arange(y0, y1, device=self.device, dtype=torch.float64)
+                                + 0.5
+                            ).unsqueeze(1)
+                            inside = torch.zeros(
+                                (y1 - y0, x1 - x0), dtype=torch.bool, device=self.device
                             )
-                            mask_vol[i] &= dm_t
+                            n_pts = len(pts)
+                            j_idx = n_pts - 1
+                            for k_idx in range(n_pts):
+                                xk, yk = float(pts[k_idx, 0]), float(pts[k_idx, 1])
+                                xj, yj = float(pts[j_idx, 0]), float(pts[j_idx, 1])
+                                if yj != yk:
+                                    cond_y = (yk > ys) != (yj > ys)
+                                    x_int = (xj - xk) * (ys - yk) / (yj - yk) + xk
+                                    inside ^= cond_y & (xs < x_int)
+                                j_idx = k_idx
+                            mask_vol[i, y0:y1, x0:x1] &= ~inside
 
         if function._pedestal_tensors is None and function._gain_tensors is None:
             work_vol = vol_t
@@ -2351,8 +2477,24 @@ class _SpotFinderGPUMixin:
             flex.size_t_range(len(reflections)), reflections.flags.strong
         )
 
-        if "shoebox" in reflections:
-            reflections.is_overloaded(experiments)
+        if "shoebox" in reflections and len(reflections) > 0:
+            used_fast_ovl = False
+            if len(experiments) == 1 and len(experiments[0].detector) == 1:
+                try:
+                    from dials_gpu.integration import _shoebox_pack_ext
+
+                    if hasattr(_shoebox_pack_ext, "parallel_check_overloads_single_panel"):
+                        sat = float(experiments[0].detector[0].get_trusted_range()[1])
+                        _shoebox_pack_ext.parallel_check_overloads_single_panel(
+                            reflections["shoebox"],
+                            reflections["flags"],
+                            sat,
+                        )
+                        used_fast_ovl = True
+                except Exception:
+                    used_fast_ovl = False
+            if not used_fast_ovl:
+                reflections.is_overloaded(experiments)
 
         reflections = self._post_process(reflections)
         return reflections

@@ -591,19 +591,76 @@ def _read_cbf_batch_fast(cbf_fn, paths, dst_ptr: int, n_elems: int) -> bool:
         return False
 
 
-def _get_static_mask_and_trusted_range_cpu(imageset, path, lookup_mask):
+def _get_multi_panel_raw_canvas_info(detector, path0: str):
+    """
+    If `detector` is either a single panel or a multi-panel CBF detector whose panels
+    tile a single 2D raw image array (via non-overlapping `raw_image_offset`s) with
+    identical trusted range, gain, pedestal, and px_mm_strategy, returns `(raw_H, raw_W)`.
+    Otherwise returns `None`.
+    """
+    if len(detector) == 1:
+        w, h = detector[0].get_image_size()
+        return int(h), int(w)
+    if not path0 or not path0.endswith((".cbf", ".cbf.gz")):
+        return None
+    p0 = detector[0]
+    tr0 = tuple(p0.get_trusted_range())
+    g0 = float(p0.get_gain())
+    ped0 = float(p0.get_pedestal())
+    s0_name = p0.get_px_mm_strategy().name()
+    max_x = 0
+    max_y = 0
+    for p in detector:
+        if (
+            tuple(p.get_trusted_range()) != tr0
+            or abs(float(p.get_gain()) - g0) > 1e-7
+            or abs(float(p.get_pedestal()) - ped0) > 1e-7
+            or p.get_px_mm_strategy().name() != s0_name
+        ):
+            return None
+        ox, oy = p.get_raw_image_offset()
+        pw, ph = p.get_image_size()
+        if ox < 0 or oy < 0:
+            return None
+        max_x = max(max_x, int(ox + pw))
+        max_y = max(max_y, int(oy + ph))
+    try:
+        if path0.endswith(".cbf.gz"):
+            import gzip
+
+            with gzip.open(path0, "rb") as fp:
+                hdr = fp.read(8192).decode("latin1", errors="ignore")
+        else:
+            with open(path0, "rb") as fp:
+                hdr = fp.read(8192).decode("latin1", errors="ignore")
+        m_fast = re.search(r"X-Binary-Size-Fastest-Dimension:\s*(\d+)", hdr)
+        m_slow = re.search(r"X-Binary-Size-Second-Dimension:\s*(\d+)", hdr)
+        if m_fast and m_slow:
+            raw_w = int(m_fast.group(1))
+            raw_h = int(m_slow.group(1))
+            if raw_w >= max_x and raw_h >= max_y:
+                return raw_h, raw_w
+    except Exception:
+        pass
+    return None
+
+
+def _get_static_mask_and_trusted_range_cpu(imageset, path, lookup_mask, raw_hw=None):
     detector = imageset.get_detector()
-    panel = detector[0]
-    W, H = panel.get_image_size()
+    panel0 = detector[0]
+    if raw_hw is not None:
+        H, W = raw_hw
+    else:
+        W, H = panel0.get_image_size()
     ext_mask_data = imageset.external_lookup.mask.data
     has_ext_mask = not ext_mask_data.empty()
-    mask_key = (path, H, W, has_ext_mask)
+    mask_key = (path, len(detector), H, W, has_ext_mask)
     base_mask = _HOST_STATIC_MASK_CACHE.get(mask_key)
     if base_mask is not None:
         _HOST_STATIC_MASK_CACHE.move_to_end(mask_key)
-    else:
+    elif len(detector) == 1:
         base_mask = np.ascontiguousarray(
-            flumpy.to_numpy(panel.get_untrusted_rectangle_mask()).view(np.uint8)
+            flumpy.to_numpy(panel0.get_untrusted_rectangle_mask()).view(np.uint8)
         )
         if has_ext_mask:
             em = np.ascontiguousarray(
@@ -613,15 +670,40 @@ def _get_static_mask_and_trusted_range_cpu(imageset, path, lookup_mask):
         if len(_HOST_STATIC_MASK_CACHE) >= 16:
             _HOST_STATIC_MASK_CACHE.popitem(last=False)
         _HOST_STATIC_MASK_CACHE[mask_key] = base_mask
+    else:
+        base_mask = np.zeros((H, W), dtype=np.uint8)
+        for i_p, p in enumerate(detector):
+            ox, oy = p.get_raw_image_offset()
+            pw, ph = p.get_image_size()
+            pm = np.ascontiguousarray(
+                flumpy.to_numpy(p.get_untrusted_rectangle_mask()).view(np.uint8)
+            )
+            if has_ext_mask:
+                em = np.ascontiguousarray(
+                    flumpy.to_numpy(ext_mask_data[i_p].data()).view(np.uint8)
+                )
+                pm = pm & em
+            base_mask[oy : oy + ph, ox : ox + pw] = pm
+        if len(_HOST_STATIC_MASK_CACHE) >= 16:
+            _HOST_STATIC_MASK_CACHE.popitem(last=False)
+        _HOST_STATIC_MASK_CACHE[mask_key] = base_mask
 
     if lookup_mask is not None:
-        assert len(lookup_mask) == 1, f"Mask/Image are incorrect size 1 {len(lookup_mask)}"
-        lm = np.ascontiguousarray(flumpy.to_numpy(lookup_mask[0]).view(np.uint8))
-        static_mask = np.ascontiguousarray(base_mask & lm)
+        assert len(lookup_mask) == len(detector), f"Mask/Image are incorrect size {len(detector)} {len(lookup_mask)}"
+        if len(detector) == 1:
+            lm = np.ascontiguousarray(flumpy.to_numpy(lookup_mask[0]).view(np.uint8))
+            static_mask = np.ascontiguousarray(base_mask & lm)
+        else:
+            static_mask = base_mask.copy()
+            for i_p, p in enumerate(detector):
+                ox, oy = p.get_raw_image_offset()
+                pw, ph = p.get_image_size()
+                lm = np.ascontiguousarray(flumpy.to_numpy(lookup_mask[i_p]).view(np.uint8))
+                static_mask[oy : oy + ph, ox : ox + pw] &= lm
     else:
         static_mask = base_mask
 
-    tr0, tr1 = panel.get_trusted_range()
+    tr0, tr1 = panel0.get_trusted_range()
     tr_min = int(math.ceil(tr0))
     tr_max = int(math.floor(tr1))
     return static_mask, tr_min, tr_max, H, W
@@ -719,6 +801,21 @@ def _is_supported_batch_file(path0: str, H: int, W: int) -> bool:
     try:
         with open(path0, "rb") as fp:
             hdr = fp.read(4096)
+        if len(hdr) < 512:
+            return False
+        if hdr[:15] == b"{\nHEADER_BYTES=":
+            hdr_text = hdr.decode("latin1", errors="ignore")
+            hdr_bytes = int(
+                hdr_text.split("\n", 2)[1].split("=", 1)[1].replace(";", "").strip()
+            )
+            is_le = "BYTE_ORDER=little_endian" in hdr_text
+            no_comp = "COMPRESSION=" not in hdr_text or "COMPRESSION=None" in hdr_text
+            is_u16 = "Data_type=unsigned short" in hdr_text
+            is_i32 = "Data_type=long int" in hdr_text
+            if hdr_bytes >= 512 and is_le and no_comp and (is_u16 or is_i32):
+                elem_sz = 2 if is_u16 else 4
+                return os.path.getsize(path0) >= hdr_bytes + H * W * elem_sz
+            return False
         if len(hdr) != 4096 or hdr[:4] != b"II*\x00":
             return False
         rw, rh, rd = struct.unpack("<III", hdr[1104:1116])
@@ -732,6 +829,65 @@ def _is_supported_batch_file(path0: str, H: int, W: int) -> bool:
         )
     except Exception:
         return False
+
+
+def _extract_dynamic_shadow_polygons_cpu(imageset, frame0: int, frame1: int, H: int, W: int):
+    """
+    Precompute dynamic shadow polygons for single-panel sweeps with `imageset.has_dynamic_mask()`.
+    Returns `(poly_offs, poly_bboxes, poly_verts)` as contiguous numpy arrays indexed by absolute
+    frame index `[0, frame1)`, or `(None, None, None)` if no frame has a shadow polygon, or raises
+    ValueError if the dynamic masker cannot be represented as a single non-inverted polygon per frame.
+    """
+    if not imageset.has_dynamic_mask():
+        return None, None, None
+    masker = imageset.masker() if hasattr(imageset, "masker") else None
+    if masker is None or not hasattr(masker, "project_extrema"):
+        raise ValueError("Unsupported dynamic masker")
+    # Check if masker has invert_mask=True by inspecting getinitargs or testing one frame
+    detector = imageset.get_detector()
+    scan = imageset.get_scan()
+    if scan is None or len(detector) != 1:
+        raise ValueError("Unsupported scan or multi-panel dynamic mask")
+    img_start = scan.get_image_range()[0]
+    arr_start = scan.get_array_range()[0]
+
+    poly_offs = np.zeros(frame1 + 1, dtype=np.int32)
+    poly_bboxes = np.zeros((frame1, 4), dtype=np.int32)
+    verts_list = []
+    cur_off = 0
+    any_poly = False
+    checked_invert = False
+
+    for f_abs in range(frame0, frame1):
+        img_idx = (f_abs - arr_start) + img_start
+        angle = scan.get_angle_from_image_index(img_idx, deg=True)
+        ext = masker.project_extrema(detector, angle)
+        if not checked_invert and (len(ext) == 0 or len(ext[0]) == 0):
+            # When project_extrema is empty, non-inverted get_mask returns all-True
+            m0 = masker.get_mask(detector, angle)
+            if len(m0) > 0 and len(m0[0]) > 0 and not m0[0][0]:
+                raise ValueError("Inverted dynamic mask not supported in polygon fast path")
+            checked_invert = True
+        if len(ext) > 0 and len(ext[0]) >= 3:
+            pts = np.ascontiguousarray(flumpy.to_numpy(ext[0]), dtype=np.float64)
+            x0 = max(0, int(math.floor(float(pts[:, 0].min()))))
+            y0 = max(0, int(math.floor(float(pts[:, 1].min()))))
+            x1 = min(W, int(math.floor(float(pts[:, 0].max()))) + 1)
+            y1 = min(H, int(math.floor(float(pts[:, 1].max()))) + 1)
+            if x0 < x1 and y0 < y1:
+                poly_bboxes[f_abs, 0] = x0
+                poly_bboxes[f_abs, 1] = x1
+                poly_bboxes[f_abs, 2] = y0
+                poly_bboxes[f_abs, 3] = y1
+                verts_list.append(pts)
+                cur_off += len(pts)
+                any_poly = True
+        poly_offs[f_abs + 1] = cur_off
+
+    if not any_poly:
+        return None, None, None
+    poly_verts = np.ascontiguousarray(np.vstack(verts_list), dtype=np.float64)
+    return poly_offs, poly_bboxes, poly_verts
 
 
 def _try_run_slabbed_volume_integration(
@@ -748,7 +904,7 @@ def _try_run_slabbed_volume_integration(
     if task_self.params.debug.output:
         return None
     detector = imageset.get_detector()
-    if len(detector) != 1 or imageset.has_dynamic_mask():
+    if len(detector) != 1:
         return None
     if (
         not imageset.external_lookup.pedestal.data.empty()
@@ -783,6 +939,15 @@ def _try_run_slabbed_volume_integration(
     static_mask_np, tr_min, tr_max, H, W = _get_static_mask_and_trusted_range_cpu(
         imageset, path0, task_self.params.lookup.mask
     )
+    try:
+        poly_offs, poly_bboxes, poly_verts = _extract_dynamic_shadow_polygons_cpu(
+            imageset, frame0, frame1, H, W
+        )
+    except Exception:
+        return None
+    poly_offs_ptr = int(poly_offs.ctypes.data) if poly_offs is not None else 0
+    poly_bboxes_ptr = int(poly_bboxes.ctypes.data) if poly_bboxes is not None else 0
+    poly_verts_ptr = int(poly_verts.ctypes.data) if poly_verts is not None else 0
     rejected_arr = np.array(
         [1 if imageset.is_marked_for_rejection(i) else 0 for i in range(n_frames)],
         dtype=np.uint8,
@@ -1267,6 +1432,9 @@ def _try_run_slabbed_volume_integration(
                     H,
                     W,
                     int(wide_valid_flags.ctypes.data),
+                    (poly_offs_ptr, poly_bboxes_ptr, poly_verts_ptr)
+                    if poly_offs_ptr
+                    else None,
                 )
                 extract_time += time_fn() - st_e
 
@@ -1318,6 +1486,9 @@ def _try_run_slabbed_volume_integration(
                         bp[22],
                         prof_b,
                         prof_e,
+                        poly_offs_ptr,
+                        poly_bboxes_ptr,
+                        poly_verts_ptr,
                     )
                     _shoebox_pack_ext.integrate_slab_from_volume_fast(
                         fused_fitter, slab_ind, fused_cols, call_params
@@ -1356,6 +1527,9 @@ def _try_run_slabbed_volume_integration(
                     H,
                     W,
                     int(valid_flags.ctypes.data),
+                    (poly_offs_ptr, poly_bboxes_ptr, poly_verts_ptr)
+                    if poly_offs_ptr
+                    else None,
                 )
                 if (
                     abs(float(detector[0].get_pedestal())) > 1e-7
@@ -1440,6 +1614,9 @@ def _try_run_slabbed_volume_integration(
                     H,
                     W,
                     int(wide_valid_flags.ctypes.data),
+                    (poly_offs_ptr, poly_bboxes_ptr, poly_verts_ptr)
+                    if poly_offs_ptr
+                    else None,
                 )
                 extract_time += time_fn() - st_e
 
@@ -1559,10 +1736,18 @@ class IntegratorGPU(Integrator):
                 exp = self.experiments[0]
                 imageset = exp.imageset
                 detector = imageset.get_detector()
+                dyn_ok = not imageset.has_dynamic_mask()
+                if not dyn_ok:
+                    masker = imageset.masker() if hasattr(imageset, "masker") else None
+                    dyn_ok = (
+                        masker is not None
+                        and hasattr(masker, "project_extrema")
+                        and exp.scan is not None
+                    )
                 if (
                     imageset is not None
                     and len(detector) == 1
-                    and not imageset.has_dynamic_mask()
+                    and dyn_ok
                     and imageset.external_lookup.pedestal.data.empty()
                     and imageset.external_lookup.gain.data.empty()
                 ):

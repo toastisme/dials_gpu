@@ -16,8 +16,9 @@ its own previous outputs.
     and writing DIALS .expt/.refl files. Its main time is the `total` mxi reports with
     --timing (its own work, including reading and writing those files); the command's
     wall-clock time, which adds process start-up and, for --gpu, CUDA initialisation,
-    is shown beside it. mxi reads NXmx (HDF5) images only: for CBF data it fails at
-    spot finding, and that is reported as such.
+    is shown beside it. mxi reads NXmx (HDF5) images only: when the input .expt uses
+    non-.nxs images (such as CBF sweeps), they are converted to .nxs on NFS before
+    mxi runs (using cbf2nxmx) and that conversion is excluded from the timings.
 
 Repeats: dials runs each stage once (--cpu-repeats), dials_gpu --gpu-repeats times in
 one process (default 2: the first call, then "warm" calls that can reuse in-process
@@ -375,29 +376,464 @@ def mxi_info(binary: str | None) -> dict:
     return {"path": path, "version": version, "gpu": "CUDA" in version or "Metal" in version}
 
 
+def _is_hdf5_file(path: str | Path) -> bool:
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return False
+        with open(p, "rb") as f:
+            return f.read(8) == b"\x89HDF\r\n\x1a\n"
+    except OSError:
+        return False
+
+
+def _valid_cached_nxs(path: Path, n_images: int) -> bool:
+    if not _is_hdf5_file(path):
+        return False
+    try:
+        import h5py
+
+        with h5py.File(path, "r") as f:
+            ds = f.get("/entry/data/data")
+            return ds is not None and len(ds.shape) == 3 and int(ds.shape[0]) == int(n_images)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _mount_root(path: Path) -> Path:
+    p = path.resolve()
+    if not p.exists():
+        p = p.parent
+    try:
+        dev = p.stat().st_dev
+        while p.parent != p and p.parent.stat().st_dev == dev:
+            p = p.parent
+    except OSError:
+        pass
+    return p
+
+
+def _mxi_nxs_target_path(
+    tmpl: str,
+    outdir: Path,
+    nxs_dir: str | None = None,
+    scan_range: tuple[int, int] | None = None,
+) -> Path:
+    """Choose a .nxs output path on the NFS mount so mxi reads over NFS like dials/dials_gpu."""
+    raw_p = Path(tmpl).expanduser()
+    src_dir = raw_p.parent.resolve() if raw_p.parent.exists() else raw_p.parent
+    name = raw_p.name
+    for ext in (".cbf.gz", ".cbf.bz2", ".cbf", ".img.gz", ".img.bz2", ".img", ".sfrm", ".tif", ".tiff", ".mccd", ".osc"):
+        if name.lower().endswith(ext):
+            name = name[: -len(ext)]
+            break
+    name = re.sub(r"[._-]?#+.*$", "", name) or "converted"
+    if scan_range is not None and scan_range[0] > 1:
+        name = f"{name}_{scan_range[0]}_{scan_range[1]}"
+    fname = f"{name}.nxs"
+
+    if nxs_dir:
+        base = Path(nxs_dir).expanduser().resolve()
+        base.mkdir(parents=True, exist_ok=True)
+        return base / fname
+
+    mnt = _mount_root(src_dir)
+    try:
+        rel = src_dir.relative_to(mnt)
+    except ValueError:
+        rel = Path(src_dir.name)
+
+    user = os.environ.get("USER") or os.environ.get("LOGNAME") or "user"
+    candidates: list[Path] = []
+    if str(mnt).startswith("/nfs"):
+        if os.access(src_dir, os.W_OK):
+            candidates.append(src_dir)
+        candidates.append(mnt / "home" / user / "mxi_nxs" / rel)
+        candidates.append(mnt / "mxi_nxs" / user / rel)
+    if Path("/nfs/ccp4data/home").is_dir():
+        candidates.append(Path("/nfs/ccp4data/home") / user / "mxi_nxs" / rel)
+    if os.access(src_dir, os.W_OK):
+        candidates.append(src_dir)
+    candidates.append(outdir)
+
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            if os.access(cand, os.W_OK):
+                return cand / fname
+        except OSError:
+            continue
+    return outdir / fname
+
+
+def _build_sweep_from_expt_models(
+    files: list[Path],
+    first_cbf,
+    beam: dict,
+    detector: dict,
+    gonio: dict,
+    scan: dict,
+):
+    """Construct a cbf2nxmx.geometry.Sweep from dxtbx .expt models when CBFs are mini-CBFs."""
+    import numpy as np
+    from cbf2nxmx.geometry import Axis, Module, Sweep
+
+    hdr = first_cbf.header if first_cbf is not None else None
+    panel = detector["panels"][0]
+    if "oscillation" in scan:
+        osc_start, osc_inc = float(scan["oscillation"][0]), float(scan["oscillation"][1])
+    else:
+        o = scan["properties"]["oscillation"]
+        osc_start = float(o[0])
+        osc_inc = float(o[1] - o[0]) if len(o) > 1 else float(scan["properties"].get("oscillation_width", [0.0])[0])
+
+    n = len(files)
+    axes: dict[str, Axis] = {}
+    values: dict[str, np.ndarray] = {}
+    gchain: list[str] = []
+    if "axes" in gonio:
+        g_names = gonio.get("names") or [f"GON_{i}" for i in range(len(gonio["axes"]))]
+        for idx_a, nm in enumerate(g_names):
+            aid = nm if nm not in gchain else f"{nm}_{idx_a}"
+            gchain.append(aid)
+        for idx_a, (aid, vec, ang) in enumerate(zip(gchain, gonio["axes"], gonio["angles"])):
+            dep = gchain[idx_a + 1] if idx_a + 1 < len(gchain) else None
+            axes[aid] = Axis(
+                id=aid,
+                type="rotation",
+                equipment="goniometer",
+                depends_on=dep,
+                vector=np.asarray(vec, float),
+                offset=np.zeros(3),
+            )
+            if idx_a == gonio["scan_axis"]:
+                values[aid] = osc_start + osc_inc * np.arange(n)
+            else:
+                values[aid] = np.full(n, float(ang))
+        scan_axis = gchain[gonio["scan_axis"]]
+    else:
+        # Decompose F and S if non-identity, otherwise single rotation_axis
+        from scipy.spatial.transform import Rotation
+
+        F = np.asarray(gonio.get("fixed_rotation", np.eye(3).ravel()), float).reshape(3, 3)
+        S = np.asarray(gonio.get("setting_rotation", np.eye(3).ravel()), float).reshape(3, 3)
+        rot_vec = np.asarray(gonio["rotation_axis"], float)
+        chain_defs: list[tuple[str, np.ndarray, np.ndarray]] = []
+        if not np.allclose(F, np.eye(3), atol=1e-7):
+            rv = Rotation.from_matrix(F).as_rotvec()
+            ang_deg = float(np.degrees(np.linalg.norm(rv)))
+            u = rv / np.linalg.norm(rv) if ang_deg > 0 else np.array([1.0, 0.0, 0.0])
+            chain_defs.append(("GON_FIXED", u, np.full(n, ang_deg)))
+        chain_defs.append(("GON_OMEGA", rot_vec, osc_start + osc_inc * np.arange(n)))
+        if not np.allclose(S, np.eye(3), atol=1e-7):
+            rv = Rotation.from_matrix(S).as_rotvec()
+            ang_deg = float(np.degrees(np.linalg.norm(rv)))
+            u = rv / np.linalg.norm(rv) if ang_deg > 0 else np.array([1.0, 0.0, 0.0])
+            chain_defs.append(("GON_SETTING", u, np.full(n, ang_deg)))
+        gchain = [c[0] for c in chain_defs]
+        scan_axis = "GON_OMEGA"
+        for idx_a, (aid, vec, val_arr) in enumerate(chain_defs):
+            dep = gchain[idx_a + 1] if idx_a + 1 < len(gchain) else None
+            axes[aid] = Axis(
+                id=aid,
+                type="rotation",
+                equipment="goniometer",
+                depends_on=dep,
+                vector=vec,
+                offset=np.zeros(3),
+            )
+            values[aid] = val_arr
+
+    mod = Module(
+        parent=None,
+        n_fast=int(panel["image_size"][0]),
+        n_slow=int(panel["image_size"][1]),
+        fast_vector=np.asarray(panel["fast_axis"], float),
+        slow_vector=np.asarray(panel["slow_axis"], float),
+        pixel_fast_mm=float(panel["pixel_size"][0]),
+        pixel_slow_mm=float(panel["pixel_size"][1]),
+        offset_mm=np.asarray(panel["origin"], float),
+        fast_axis_id="ELEMENT_X",
+        slow_axis_id="ELEMENT_Y",
+    )
+    overload = (
+        int(panel["trusted_range"][1]) + 1
+        if "trusted_range" in panel
+        else (hdr.count_cutoff if hdr else None)
+    )
+    props = scan.get("properties", {}) if isinstance(scan.get("properties"), dict) else {}
+    exp_times = props.get("exposure_time", [])
+    exp_t = float(exp_times[0]) if exp_times else (hdr.exposure_time_s if hdr else None)
+    frm_t = hdr.exposure_period_s if (hdr and hdr.exposure_period_s) else exp_t
+
+    return Sweep(
+        files=files,
+        first=first_cbf,
+        axes=axes,
+        values=values,
+        scan_axis=scan_axis,
+        scan_start=osc_start,
+        scan_increment=osc_inc,
+        goniometer_chain=gchain,
+        detector_chain=[],
+        module=mod,
+        wavelength_a=float(beam["wavelength"]),
+        overload=overload,
+        undefined_value=None,
+        gain=panel.get("gain"),
+        sensor_material=(hdr.sensor_material if hdr and hdr.sensor_material else panel.get("material")) or None,
+        sensor_thickness_mm=(
+            hdr.sensor_thickness_m * 1000.0
+            if hdr and hdr.sensor_thickness_m
+            else panel.get("thickness")
+        )
+        or None,
+        count_time_s=exp_t,
+        frame_time_s=frm_t,
+        dates=[hdr.date if hdr else None] * n,
+        description=hdr.model if hdr else panel.get("name"),
+        serial=hdr.serial if hdr else panel.get("identifier"),
+        threshold_ev=hdr.threshold_ev if hdr else None,
+        source_name=None,
+        source_type=None,
+        sample_name=None,
+        polarization_ratio=hdr.polarization if hdr else None,
+    )
+
+
+def _write_nxmx_from_dxtbx(expt_path: Path, exp_idx: int, sweep, out_nxs: Path, opts) -> None:
+    """Write an NXmx HDF5 file via cbf2nxmx's metadata/pixel layout using dxtbx to read non-CBF frames."""
+    import h5py
+    import numpy as np
+    from cbf2nxmx.cbf import CbfFile
+    from cbf2nxmx.nxmx import DETECTOR, WriteReport, _compression, _provenance, _write_metadata
+    from cbf2nxmx.pixels import BAD_BIT, GAP_BIT, Policy, choose_dtype, convert
+    from dxtbx import flumpy
+    from dxtbx.model.experiment_list import ExperimentListFactory
+
+    if sweep.first is None:
+        sweep.first = CbfFile(path=sweep.files[0], block=None, header=None, binary=None, cif_text="")
+
+    expts = ExperimentListFactory.from_json_file(str(expt_path), check_format=True)
+    iset = expts[exp_idx].imageset
+    n = len(iset)
+    pad_before = max(0, int(expts[exp_idx].scan.get_image_range()[0]) - 1) if expts[exp_idx].scan is not None else 0
+    n_total = pad_before + n
+    dtype = choose_dtype(opts.dtype, sweep.overload)
+    policy = Policy(dtype=dtype, overflow="clip")
+    saturation = policy.saturation_value(sweep.overload)
+    report = WriteReport(path=out_nxs, dtype=np.dtype(dtype).name, saturation_value=saturation, n_images=n_total)
+    shape = (n_total, sweep.module.n_slow, sweep.module.n_fast)
+    comp = _compression(opts.compression)
+    tr0 = int(expts[exp_idx].detector[0].get_trusted_range()[0])
+
+    with h5py.File(out_nxs, "w", libver="earliest") as f:
+        _write_metadata(f, sweep, policy, opts, saturation)
+        f.flush()
+        ds = f["entry/data"].create_dataset("data", shape=shape, dtype=dtype, chunks=(1,) + shape[1:], **comp)
+        mask = np.zeros(shape[1:], dtype=np.uint32)
+        if pad_before > 0:
+            zero_frame = np.zeros(shape[1:], dtype=dtype)
+            for p_idx in range(pad_before):
+                ds[p_idx] = zero_frame
+        for i in range(n):
+            raw = np.asarray(flumpy.to_numpy(iset.get_raw_data(i)[0]), dtype=np.int32)
+            if tr0 < 0 and np.any((raw < 0) & (raw >= tr0)):
+                raw = np.maximum(raw, 0)
+            conv = convert(raw, policy, where=f"{expt_path}[{i}]")
+            ds[pad_before + i] = conv.data
+            mask[conv.data == policy.gap_value] |= GAP_BIT
+            mask[conv.data == policy.bad_value] |= BAD_BIT
+            report.max_count = max(report.max_count, conv.maximum)
+        f[DETECTOR].create_dataset("pixel_mask", data=mask, compression="gzip", compression_opts=4, chunks=mask.shape)
+        report.masked_gap = int(np.count_nonzero(mask & GAP_BIT))
+        report.masked_bad = int(np.count_nonzero(mask & BAD_BIT))
+        _provenance(f, sweep, report, opts)
+
+
+def prepare_mxi_expt(
+    expt: Path,
+    outdir: Path,
+    cfg: dict,
+    wlog,
+) -> tuple[dict[str, dict], list[str], float]:
+    """Ensure outdir/imported.expt points to .nxs files on NFS for mxi (converting via cbf2nxmx if needed).
+
+    Returns (restore_map, converted_nxs_paths, conversion_wall_seconds).
+    """
+    doc = json.loads(expt.read_text())
+    experiments = doc.get("experiment", [])
+    imagesets = doc.get("imageset", [])
+    if not experiments or not imagesets:
+        shutil.copy(expt, outdir / "imported.expt")
+        return {}, [], 0.0
+
+    restore_map: dict[str, dict] = {}
+    converted_paths: list[str] = []
+    t0_all = time.perf_counter()
+
+    for exp_idx, exp_obj in enumerate(experiments):
+        iset_idx = int(exp_obj.get("imageset", 0))
+        if iset_idx >= len(imagesets):
+            continue
+        iset = imagesets[iset_idx]
+        tmpl = iset.get("template", "")
+        if not tmpl:
+            continue
+        if "#" not in tmpl and _is_hdf5_file(tmpl):
+            continue
+
+        scan_idx = int(exp_obj.get("scan", 0))
+        scan = doc["scan"][scan_idx]
+        img_range = tuple(scan["image_range"])
+        n_images = int(img_range[1] - img_range[0] + 1)
+        is_plain_cbf = tmpl.lower().endswith(".cbf")
+        expected_nxs_frames = n_images if (is_plain_cbf and img_range[0] == 1) else int(img_range[1])
+
+        nxs_path = _mxi_nxs_target_path(
+            tmpl,
+            outdir=outdir,
+            nxs_dir=cfg.get("mxi_nxs_dir"),
+            scan_range=(int(img_range[0]), int(img_range[1])),
+        )
+
+        if _valid_cached_nxs(nxs_path, expected_nxs_frames):
+            msg = f"[mxi] reusing cached NXmx on NFS: {nxs_path} (conversion not timed)"
+            wlog(msg)
+            print(msg, flush=True)
+        else:
+            from cbf2nxmx.cbf import CbfError, read_header
+            from cbf2nxmx.cli import expand
+            from cbf2nxmx.geometry import GeometryError, build_sweep
+            from cbf2nxmx.nxmx import WriteOptions, write_nxmx
+            from cbf2nxmx.pixels import OverflowError_
+
+            msg = f"[mxi] converting {tmpl} -> {nxs_path} via cbf2nxmx (not included in timings)..."
+            wlog(msg)
+            print(msg, flush=True)
+            t_conv0 = time.perf_counter()
+            files = expand([tmpl])
+            if len(files) > n_images and img_range[0] >= 1 and img_range[1] <= len(files):
+                files = files[img_range[0] - 1 : img_range[1]]
+            if not files:
+                files = [Path(tmpl.replace("#" * tmpl.count("#"), f"{k:0{tmpl.count('#')}d}")) for k in range(img_range[0], img_range[1] + 1)]
+
+            tmp_nxs = nxs_path.with_name(f".{nxs_path.stem}.tmp.{os.getpid()}.nxs")
+            beam = doc["beam"][int(exp_obj.get("beam", 0))]
+            detector = doc["detector"][int(exp_obj.get("detector", 0))]
+            gonio = doc["goniometer"][int(exp_obj.get("goniometer", 0))]
+            opts = WriteOptions(quiet=True, nproc=int(cfg.get("mxi_threads") or os.cpu_count() or 1))
+
+            try:
+                is_plain_cbf = files[0].name.lower().endswith(".cbf") and img_range[0] == 1
+                if is_plain_cbf:
+                    try:
+                        sweep = build_sweep(files)
+                    except GeometryError:
+                        first_cbf = read_header(files[0])
+                        sweep = _build_sweep_from_expt_models(files, first_cbf, beam, detector, gonio, scan)
+                    try:
+                        write_nxmx(sweep, tmp_nxs, opts)
+                    except OverflowError_:
+                        opts_i32 = WriteOptions(dtype="int32", overflow="clip", quiet=True, nproc=opts.nproc)
+                        write_nxmx(sweep, tmp_nxs, opts_i32)
+                else:
+                    try:
+                        first_cbf = read_header(files[0]) if ".cbf" in files[0].name.lower() else None
+                    except CbfError:
+                        first_cbf = None
+                    sweep = _build_sweep_from_expt_models(files, first_cbf, beam, detector, gonio, scan)
+                    _write_nxmx_from_dxtbx(expt, exp_idx, sweep, tmp_nxs, opts)
+                os.replace(tmp_nxs, nxs_path)
+            except Exception:
+                tmp_nxs.unlink(missing_ok=True)
+                raise
+
+            dt_conv = time.perf_counter() - t_conv0
+            done_msg = f"[mxi] wrote {nxs_path} ({n_images} frames) in {dt_conv:.1f} s (excluded from timings)"
+            wlog(done_msg)
+            print(done_msg, flush=True)
+
+        restore_map[str(nxs_path)] = copy.deepcopy(iset)
+        iset["template"] = str(nxs_path)
+        iset["single_file_indices"] = (
+            list(range(n_images))
+            if (is_plain_cbf and img_range[0] == 1)
+            else list(range(int(img_range[0]) - 1, int(img_range[1])))
+        )
+        converted_paths.append(str(nxs_path))
+
+    (outdir / "imported.expt").write_text(json.dumps(doc, indent=2))
+    return restore_map, converted_paths, (time.perf_counter() - t0_all if converted_paths else 0.0)
+
+
+def _restore_mxi_imagesets(outdir: Path, restore_map: dict[str, dict]) -> None:
+    """Restore original imageset blocks in mxi's output .expt files so stage comparisons match dials."""
+    if not restore_map:
+        return
+    for rel in ("indexed.expt", "refined.expt", "integrated.expt", "scaled.expt", "static/refined.expt", "gpu/integrated.expt"):
+        p = outdir / rel
+        if not p.is_file():
+            continue
+        try:
+            doc = json.loads(p.read_text())
+            changed = False
+            isets = doc.get("imageset", [])
+            for i, iset in enumerate(isets):
+                tmpl = iset.get("template") if isinstance(iset, dict) else None
+                if tmpl in restore_map:
+                    isets[i] = copy.deepcopy(restore_map[tmpl])
+                    changed = True
+            if changed:
+                p.write_text(json.dumps(doc, indent=2))
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def run_mxi(expt: Path, outdir: Path, cfg: dict, timeout: float) -> dict:
     """Run mxi's chain as separate commands; returns a state like the dials workers'."""
     _clear(outdir)
     mxi = cfg["mxi"]["path"]
     threads = ["-j", str(cfg["mxi_threads"])]
     args = cfg["mxi_args"]
-    deadline = time.monotonic() + timeout
     state = {"stages": {}, "mxi_version": cfg["mxi"].get("version")}
-    shutil.copy(expt, outdir / "imported.expt")
     # Same files as the dials workers: worker_results.json (rewritten after every change)
     # and worker.log (every command, its full output for each repeat, and a summary line).
     state_path = outdir / "worker_results.json"
     worker_log = outdir / "worker.log"
     worker_log.write_text("")
+
+    def wlog(text):
+        with open(worker_log, "a") as f:
+            f.write(text if text.endswith("\n") else text + "\n")
+
+    # Convert non-.nxs inputs to .nxs on NFS before starting the timer or timeout deadline.
+    restore_map: dict[str, dict] = {}
+    try:
+        restore_map, converted_nxs, conv_s = prepare_mxi_expt(expt, outdir, cfg, wlog)
+        if converted_nxs:
+            state["converted_nxs"] = converted_nxs
+            state["conversion_s"] = conv_s
+    except Exception as e:  # noqa: BLE001
+        t_start = time.perf_counter()
+        err = f"NXmx conversion for mxi failed: {type(e).__name__}: {e}"
+        wlog(err)
+        state["stages"]["find_spots"] = {"status": FAILED, "times": [], "error": err,
+                                         "traceback": traceback.format_exc(limit=8)}
+        for k, _, _ in STAGES[1:]:
+            state["stages"][k] = {"status": SKIPPED, "times": [], "error": "earlier stage did not succeed"}
+        for k in MXI_GPU_STAGES:
+            state["stages"][k] = {"status": SKIPPED, "times": [], "error": "earlier stage did not succeed"}
+        state["worker_wall_s"] = time.perf_counter() - t_start
+        state_path.write_text(json.dumps(state, indent=1))
+        return state
+
+    deadline = time.monotonic() + timeout
     t_start = time.perf_counter()
 
     def save():
         state["worker_wall_s"] = time.perf_counter() - t_start
         state_path.write_text(json.dumps(state, indent=1))
-
-    def wlog(text):
-        with open(worker_log, "a") as f:
-            f.write(text if text.endswith("\n") else text + "\n")
 
     save()
 
@@ -475,62 +911,65 @@ def run_mxi(expt: Path, outdir: Path, cfg: dict, timeout: float) -> dict:
     static_dir = outdir / "static"
     static_dir.mkdir()
 
-    # 1. Spot finding (and the --gpu variant, timed only)
-    run("find_spots", [mxi, "find", "imported.expt", "-o", "strong.refl", "--timing", *threads, *args["find"]])
-    if not checked("find_spots"):
-        skip(rest)
-        return state
-    if cfg["mxi_gpu"]:
-        if run("find_spots_gpu", [mxi, "find", str(outdir / "imported.expt"), "-o", "strong.refl",
-                                  "--gpu", "--timing", *threads, *args["find"]], cwd=gpu_dir):
-            ok, why = validate("find_spots", gpu_dir)
-            if not ok:
-                state["stages"]["find_spots_gpu"].update(status=INVALID, times=[], error=why)
-                save()
-    else:
-        skip(["find_spots_gpu"], "mxi build has no GPU")
+    try:
+        # 1. Spot finding (and the --gpu variant, timed only)
+        run("find_spots", [mxi, "find", "imported.expt", "-o", "strong.refl", "--timing", *threads, *args["find"]])
+        if not checked("find_spots"):
+            skip(rest)
+            return state
+        if cfg["mxi_gpu"]:
+            if run("find_spots_gpu", [mxi, "find", str(outdir / "imported.expt"), "-o", "strong.refl",
+                                      "--gpu", "--timing", *threads, *args["find"]], cwd=gpu_dir):
+                ok, why = validate("find_spots", gpu_dir)
+                if not ok:
+                    state["stages"]["find_spots_gpu"].update(status=INVALID, times=[], error=why)
+                    save()
+        else:
+            skip(["find_spots_gpu"], "mxi build has no GPU")
 
-    # 2. Indexing
-    run("index", [mxi, "index", "imported.expt", "strong.refl", "--output-expt", "indexed.expt",
-                  "--output-refl", "indexed.refl", "--timing", *threads, *index_sym, *args["index"]])
-    if not checked("index"):
-        skip(rest)
-        return state
+        # 2. Indexing
+        run("index", [mxi, "index", "imported.expt", "strong.refl", "--output-expt", "indexed.expt",
+                      "--output-refl", "indexed.refl", "--timing", *threads, *index_sym, *args["index"]])
+        if not checked("index"):
+            skip(rest)
+            return state
 
-    # 3. Refinement: static (timed only), then mxi's default, which feeds integration
-    run("refine_static", [mxi, "refine", str(outdir / "indexed.expt"), str(outdir / "indexed.refl"), "--static",
-                          "--output-expt", "refined.expt", "--output-refl", "refined.refl", "--timing",
-                          *threads, *args["refine"]], cwd=static_dir)
-    run("refine", [mxi, "refine", "indexed.expt", "indexed.refl", "--output-expt", "refined.expt",
-                   "--output-refl", "refined.refl", "--timing", *threads, *args["refine"]])
-    if not checked("refine"):
-        skip(rest)
-        return state
+        # 3. Refinement: static (timed only), then mxi's default, which feeds integration
+        run("refine_static", [mxi, "refine", str(outdir / "indexed.expt"), str(outdir / "indexed.refl"), "--static",
+                              "--output-expt", "refined.expt", "--output-refl", "refined.refl", "--timing",
+                              *threads, *args["refine"]], cwd=static_dir)
+        run("refine", [mxi, "refine", "indexed.expt", "indexed.refl", "--output-expt", "refined.expt",
+                       "--output-refl", "refined.refl", "--timing", *threads, *args["refine"]])
+        if not checked("refine"):
+            skip(rest)
+            return state
 
-    # 4. Integration (and the --gpu variant, timed only)
-    skip(["integrate_nproc1"], "dials only")
-    run("integrate", [mxi, "integrate", "refined.expt", "refined.refl", "-o", "integrated.refl",
-                      "--output-expt", "integrated.expt", "--timing", *threads, *args["integrate"]])
-    if cfg["mxi_gpu"]:
-        if run("integrate_gpu", [mxi, "integrate", str(outdir / "refined.expt"), str(outdir / "refined.refl"),
-                                 "-o", "integrated.refl", "--output-expt", "integrated.expt", "--gpu",
-                                 "--timing", *threads, *args["integrate"]], cwd=gpu_dir):
-            ok, why = validate("integrate", gpu_dir)
-            if not ok:
-                state["stages"]["integrate_gpu"].update(status=INVALID, times=[], error=why)
-                save()
-    else:
-        skip(["integrate_gpu"], "mxi build has no GPU")
-    if not checked("integrate"):
-        skip(rest)
-        return state
+        # 4. Integration (and the --gpu variant, timed only)
+        skip(["integrate_nproc1"], "dials only")
+        run("integrate", [mxi, "integrate", "refined.expt", "refined.refl", "-o", "integrated.refl",
+                          "--output-expt", "integrated.expt", "--timing", *threads, *args["integrate"]])
+        if cfg["mxi_gpu"]:
+            if run("integrate_gpu", [mxi, "integrate", str(outdir / "refined.expt"), str(outdir / "refined.refl"),
+                                     "-o", "integrated.refl", "--output-expt", "integrated.expt", "--gpu",
+                                     "--timing", *threads, *args["integrate"]], cwd=gpu_dir):
+                ok, why = validate("integrate", gpu_dir)
+                if not ok:
+                    state["stages"]["integrate_gpu"].update(status=INVALID, times=[], error=why)
+                    save()
+        else:
+            skip(["integrate_gpu"], "mxi build has no GPU")
+        if not checked("integrate"):
+            skip(rest)
+            return state
 
-    # 5. Scaling, in the known space group (mxi scale works in P1 unless told otherwise)
-    scale_sym = ["--space-group", sym["space_group"]] if sym["space_group"] else []
-    run("scale", [mxi, "scale", "integrated.expt", "integrated.refl", "-o", "scaled.refl",
-                  "--output-expt", "scaled.expt", "--timing", *threads, *scale_sym, *args["scale"]])
-    checked("scale")
-    return state
+        # 5. Scaling, in the known space group (mxi scale works in P1 unless told otherwise)
+        scale_sym = ["--space-group", sym["space_group"]] if sym["space_group"] else []
+        run("scale", [mxi, "scale", "integrated.expt", "integrated.refl", "-o", "scaled.refl",
+                      "--output-expt", "scaled.expt", "--timing", *threads, *scale_sym, *args["scale"]])
+        checked("scale")
+        return state
+    finally:
+        _restore_mxi_imagesets(outdir, restore_map)
 
 
 def _tail(path: Path, n: int = 15) -> str:
@@ -732,6 +1171,11 @@ def write_report(all_results: dict, path: Path) -> list[str]:
         info = next((res[i] for i in ("dials_gpu", "dials") if res.get(i, {}).get("n_images") is not None), {})
         if info:
             lines.append(f"{info.get('n_experiments')} experiment(s), {info.get('n_images')} images.")
+        conv_nxs = (res.get("mxi") or {}).get("converted_nxs")
+        if conv_nxs:
+            conv_s = (res.get("mxi") or {}).get("conversion_s", 0.0)
+            nxs_list = ", ".join(f"`{p}`" for p in conv_nxs)
+            lines += ["", f"> **Note:** converted to `.nxs` on NFS for `mxi` ({conv_s:.1f} s, excluded from timings): {nxs_list}"]
         if any((res.get(i) or {}).get("dynamic_mask") for i in ("dials", "dials_gpu")):
             msg = (f"{name}: the imageset has a dynamic (goniometer shadow) mask. dials_gpu's fast "
                    "slabbed integration path (single-panel sweeps of more than 64 images) does not "
@@ -913,6 +1357,8 @@ def main(argv=None) -> int:
         p.add_argument(f"--{stage}-phil", default="", metavar="PHIL",
                        help=f"extra PHIL for dials and dials_gpu {stage}, e.g. \"a=1 b=2\"")
     p.add_argument("--mxi", default=None, metavar="PATH", help="mxi program (default: $MXI, or mxi on the PATH)")
+    p.add_argument("--mxi-nxs-dir", default=None, metavar="DIR",
+                   help="NFS directory for converted .nxs files for mxi (default: auto on same NFS mount)")
     p.add_argument("--mxi-threads", type=int, default=os.cpu_count(), help="mxi -j (default: all CPUs, %(default)s)")
     p.add_argument("--mxi-repeats", type=int, default=2, help="mxi runs per stage (default: %(default)s)")
     p.add_argument("--no-mxi-gpu", action="store_true", help="do not time mxi find/integrate --gpu")
@@ -956,6 +1402,7 @@ def main(argv=None) -> int:
         # PHIL given as "a=1 b=2" on the command line -> list of assignments
         **{f"{s}_phil": shlex.split(getattr(opts, f"{s}_phil")) for s in PHIL_SCOPES},
         "mxi": mxi,
+        "mxi_nxs_dir": opts.mxi_nxs_dir,
         "mxi_threads": opts.mxi_threads,
         "mxi_repeats": max(1, opts.mxi_repeats),
         "mxi_gpu": bool(mxi.get("gpu")) and not opts.no_mxi_gpu,

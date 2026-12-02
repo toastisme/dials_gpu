@@ -90,9 +90,24 @@ class NeighborAnalysisGPU(NeighborAnalysis):
                     else:
                         idx_t = torch.from_numpy(idx_entering).to(device=self.device)
                         pts = rs_t[idx_t]
-                        dist_mat = torch.cdist(pts, pts)
-                        dist_mat.fill_diagonal_(float("inf"))
-                        min_dists = dist_mat.min(dim=1).values
+                        n_pts = int(pts.shape[0])
+                        chunk_sz = 2048
+                        if n_pts <= chunk_sz:
+                            dist_mat = torch.cdist(pts, pts)
+                            dist_mat.fill_diagonal_(float("inf"))
+                            min_dists = dist_mat.min(dim=1).values
+                            del dist_mat
+                        else:
+                            min_dists = torch.empty(
+                                (n_pts,), dtype=torch.float64, device=self.device
+                            )
+                            for c0 in range(0, n_pts, chunk_sz):
+                                c1 = min(c0 + chunk_sz, n_pts)
+                                d_chunk = torch.cdist(pts[c0:c1], pts)
+                                ar = torch.arange(c1 - c0, device=self.device)
+                                d_chunk[ar, ar + c0] = float("inf")
+                                min_dists[c0:c1] = d_chunk.min(dim=1).values
+                                del d_chunk
                         inv_dists = torch.where(
                             min_dists > 0,
                             1.0 / min_dists,
