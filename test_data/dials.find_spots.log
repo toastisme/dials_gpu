@@ -1,5 +1,5 @@
 DIALS (2018) Acta Cryst. D74, 85-97. https://doi.org/10.1107/S2059798317017235
-DIALS 3.dev.1556-g929b88d9a
+DIALS 3.dev.1589-gd4977d075
 The following parameters have been modified:
 
 input {
@@ -14,6 +14,9 @@ Finding strong spots in imageset 0
 
 Finding spots in image 1 to 1...
 Extracting strong pixels from images on GPU
+WARN: /home/davidm/diffraction/dials/conda_base/lib/python3.14/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+
 Found 1818 strong pixels on image 1
 
 Extracted 329 spots

@@ -32,7 +32,6 @@ from dials.algorithms.integration.integrator import (
     Integrator,
     Integrator2D,
     Integrator3D,
-    Integrator3DThreaded,
     IntegratorExecutor,
     IntegratorFlat3D,
     IntegratorSingle2D,
@@ -2158,18 +2157,6 @@ class IntegratorStillsGPU(IntegratorGPU):
     finalize_reflections = staticmethod(_finalize_stills)
 
 
-class Integrator3DThreadedGPU(Integrator3DThreaded):
-    """GPU-compatible 3D Threaded integrator."""
-
-    def initialise(self):
-        _initialize_rotation_gpu(self.experiments, self.params.integration, self.reflections)
-
-    def finalise(self):
-        self.reflections, self.experiments = _finalize_rotation_gpu(
-            self.reflections, self.experiments, self.params
-        )
-
-
 def create_integrator_gpu(params, experiments, reflections):
     """
     Create a GPU integrator object with a given configuration.
@@ -2218,7 +2205,6 @@ def create_integrator_gpu(params, experiments, reflections):
         "2d": Integrator2DGPU,
         "single2d": IntegratorSingle2DGPU,
         "stills": IntegratorStillsGPU,
-        "3d_threaded": Integrator3DThreadedGPU,
     }.get(params.integration.integrator)
     if not IntegratorClass:
         raise ValueError(f"Unknown integration type {params.integration.integrator}")

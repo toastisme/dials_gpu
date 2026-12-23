@@ -3,7 +3,7 @@
   "experiment": [
     {
       "__id__": "Experiment",
-      "identifier": "17923989-b039-b7db-6365-75d4fba930d3",
+      "identifier": "9435ca1b-8ec9-2eb9-c292-7ed410cfa0bb",
       "beam": 0,
       "detector": 0,
       "goniometer": 0,
@@ -12,7 +12,7 @@
     }
   ],
   "history": [
-    "2026-10-29T09:46:51Z|dials.import|v3.25.dev0"
+    "2026-12-02T15:42:35Z|dials.import|v3.25.dev0"
   ],
   "imageset": [
     {
